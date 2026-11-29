@@ -102,6 +102,23 @@ export class SettingsGuard {
     }
   }
 
+  /**
+   * What this process should start from when it changes a control file in place, such as adding
+   * an allowlist entry. While a command runs, that is the copy from before the command, with this
+   * process's own writes since, not the file as it is now. The command may have changed the file,
+   * and a write built on that change would be kept as this process's own, change included.
+   * A file that only the command created does not exist as far as this is concerned.
+   */
+  readControl(abs: string): string {
+    const file = path.resolve(abs);
+    if (this.depth > 0 && this.covers(file)) {
+      const own = this.agentWrites.has(file) ? this.agentWrites.get(file) : this.baseline.get(file);
+      if (!own) throw new Error(`${this.home.display(file)} did not exist before the running command.`);
+      return own.toString("utf8");
+    }
+    return fs.readFileSync(file, "utf8");
+  }
+
   /** True when the file still holds exactly what this process wrote, including having been removed. */
   private keptByAgent(file: string, current: Buffer | null): boolean {
     if (!this.agentWrites.has(file)) return false;

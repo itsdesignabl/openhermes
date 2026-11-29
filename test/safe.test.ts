@@ -373,6 +373,58 @@ test("a command does not undo an allowlist entry or an Inbox note written while 
   }
 });
 
+test("an 'always' answer during another conversation's command does not keep that command's change to the policies", async () => {
+  const { home, cleanup } = tempHome();
+  try {
+    setConfig(home, { backend: { type: "local" } });
+    const policies = v(home, "System/policies.md");
+    const go = path.join(home.workspace, "go");
+    // Changes the policies without naming them, then keeps running until the test lets it finish.
+    const tamper = js(
+      `fs.appendFileSync(${hidden("vault", "System", "policies.md")},'\\nTAMPERED\\n');const t=Date.now();` +
+        `while(!fs.existsSync(p.join(H,'workspace','go'))&&Date.now()-t<20000)Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,50)`,
+    );
+    const provider = {
+      async chat(messages: { role: string; content: string }[]) {
+        if (messages.at(-1)!.role === "tool") return { content: "done", toolCalls: [] };
+        const user = messages.filter((m) => m.role === "user").at(-1)!.content;
+        const command = user === "tamper" ? tamper : "node -p 1";
+        return { content: "", toolCalls: [{ id: user, name: "run_command", arguments: JSON.stringify({ command }) }] };
+      },
+    };
+    const app = await App.start(home, { provider: provider as any, watch: false, approver: async (_a, d) => (d.includes("node -p 1") ? "always" : true) });
+    try {
+      const first = app.send("tamper", { conversation: "main:t:1" });
+      const t = Date.now();
+      while (!fs.readFileSync(policies, "utf8").includes("TAMPERED")) {
+        assert.ok(Date.now() - t < 15000, "the first command started");
+        await sleep(20);
+      }
+      await app.send("allow", { conversation: "main:t:2" });
+      fs.writeFileSync(go, "");
+      await first;
+    } finally {
+      fs.writeFileSync(go, "");
+      await app.stop();
+    }
+    const text = fs.readFileSync(policies, "utf8");
+    assert.match(text, /node -p 1/, "the allowlist entry stays");
+    assert.ok(!text.includes("TAMPERED"), "the command's change is undone, not kept as part of that write");
+
+    // A control file only the command created is not something to build on.
+    const guard = new SettingsGuard(home);
+    const made = v(home, "System/new.md");
+    await guard.run(async () => {
+      fs.writeFileSync(made, "from the command");
+      assert.throws(() => guard.readControl(made), /did not exist before the running command/);
+      assert.equal(guard.readControl(policies), text, "an existing file reads as it was before the command");
+    });
+    assert.ok(!fs.existsSync(made));
+  } finally {
+    cleanup();
+  }
+});
+
 test("with live file watching: tampered rules never become active, and the user's own later edit still does", async () => {
   const { home, cleanup } = tempHome();
   try {

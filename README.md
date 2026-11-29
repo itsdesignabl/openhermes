@@ -66,43 +66,21 @@ Everything the agent knows and does lives as Markdown in a local vault you can o
 
 ## Install (Windows)
 
-The full walkthrough, with model setup, checks, optional extras and troubleshooting, is in [docs/INSTALL-WINDOWS.md](docs/INSTALL-WINDOWS.md). In short, with [Node.js](https://nodejs.org) 22.13 or newer and Git installed, in PowerShell:
+In PowerShell:
 
 ```bash
-mkdir "C:\Openhermes Programming Files"
+irm https://raw.githubusercontent.com/itsdesignabl/openhermes/main/install.ps1 | iex
 ```
 
-```bash
-cd "C:\Openhermes Programming Files"
-```
+This creates `C:\Openhermes Programming Files`, downloads a private copy of Node.js into it if your computer has no Node.js 22.13 or newer, downloads the program, creates the vault, and adds the folder to your PATH so `openhermes` works in every new terminal. It needs no administrator rights and no Git. Until the first release package is published it builds the program from source, which takes a few minutes longer.
 
-```bash
-git clone -b main https://github.com/itsdesignabl/openhermes runtime
-```
+| Later | Command |
+|---|---|
+| Update, keeping the vault, settings and keys | `openhermes update` |
+| Start the gateway each time you log in | `openhermes autostart on` |
+| Remove everything | `powershell -ExecutionPolicy Bypass -File "C:\Openhermes Programming Files\uninstall.ps1"` |
 
-```bash
-cd runtime
-```
-
-```bash
-npm install
-```
-
-```bash
-npm run build
-```
-
-```bash
-node dist\src\cli.js init
-```
-
-`init` creates the vault and a launcher, `C:\Openhermes Programming Files\openhermes.cmd`. To call it as `openhermes` in the current PowerShell window:
-
-```bash
-Set-Alias openhermes "C:\Openhermes Programming Files\openhermes.cmd"
-```
-
-The examples below use that name.
+The full walkthrough, with installer options, installing by hand, model setup, checks, optional extras and troubleshooting, is in [docs/INSTALL-WINDOWS.md](docs/INSTALL-WINDOWS.md).
 
 On macOS and Linux the default home is `~/Openhermes Programming Files` and the launcher is `openhermes.sh`.
 
@@ -156,6 +134,9 @@ openhermes ask "what do you remember about my projects?"
 | `bench` | Measure whether learned skills make repeated tasks cheaper |
 | `stats` | What your recent turns cost, by week and by skill |
 | `doctor` | Check the installation |
+| `version` | Show which version is installed and which Node.js runs it |
+| `update` | Install the latest version (`--from <zip or link>` for a specific package) |
+| `autostart on`, `off`, `status` | Start the gateway when you log in (Windows and Linux) |
 
 | `gateway start`, `stop`, `status` | Run the always-on gateway in the background |
 | `gateway run` | Run it in the current window, with its log on screen |
@@ -262,68 +243,40 @@ openhermes pair approve <code>
 
 In group chats and servers the agent answers only when mentioned, and only to people you have approved. `/new` in a chat starts a fresh conversation.
 
-## Run commands in a sandbox
+## Where the agent's commands run
 
-Without a sandbox, a shell command the agent runs can reach any file you can. To confine commands:
+The agent can run shell commands. Where they run decides how much damage a bad one can do.
 
-1. Install [Docker Desktop](https://www.docker.com/products/docker-desktop/) and start it.
-2. In `vault\System\config.md` set `backend.type: docker`.
-3. Check it:
+**With Docker running, commands are sandboxed automatically.** This is the default (`backend.type: auto`). Commands start in `/workspace` (your `workspace` folder) inside a Linux container. The vault is at `/vault`, read-only. Your keys, the program and the rest of the computer are not visible. The container is created on the first command, kept while the agent runs so installed tools persist, and removed when it stops.
+
+**Without Docker, commands run directly on your computer, and you are told so.** A warning appears at startup, in the gateway log and in `openhermes doctor`. In that mode a command can reach any file you can, so two extra checks apply:
+
+- A command that names the agent's own settings, approvals, keys or program files always needs your approval, whatever your policies or allowlist say. "Always allow" is not offered for it, and with nobody to ask (a scheduled run) it does not run.
+- Whatever a command does, the files that control the agent are put back if it changed them: everything in `vault\System\`, each agent's `agent.md`, and the notes in `vault\Inbox\`. A changed file is restored, a deleted one is brought back, and a planted one is removed. You are told when this happens. While a command runs, changes to those files are not acted on at all.
+
+To get the sandbox, install [Docker Desktop](https://www.docker.com/products/docker-desktop/) and start it. The agent notices within a few minutes, or at the next start. Check with:
 
 ```bash
 openhermes doctor
 ```
 
-Commands then start in `/workspace` (your `workspace` folder) inside a Linux container. The vault is at `/vault`, read-only. The container is created on the first command, kept while the agent runs so installed tools persist, and removed when it stops.
+| `backend.type` | Meaning |
+|---|---|
+| `auto` | Sandbox when Docker is running, otherwise this computer with a warning. The default for new vaults |
+| `docker` | Always the sandbox. If Docker is not running, commands fail with a message; they never fall back to your computer |
+| `local` | Always this computer, without the warning. The two extra checks still apply |
+| `ssh` | Another machine, over SSH |
+
+A vault created before this default existed has `type: local` written in `vault\System\config.md`. Change it to `auto` to get the automatic choice.
 
 | Setting under `backend.docker` | Default | Meaning |
 |---|---|---|
 | `image` | `python:3.12-slim` | What is installed in the container |
 | `network` | `bridge` | `none` cuts the container off from the internet |
-| `mount_vault` | `ro` | `rw` lets commands change the vault, `none` hides it |
+| `mount_vault` | `ro` | `rw` lets commands change the vault (the settings are then guarded as described above), `none` hides it |
 | `memory`, `cpus`, `pids_limit` | `2g`, `2`, `512` | Limits |
 
 Commands that are not on the allowlist follow the `command.sandboxed` policy when the sandbox is on. Set it to `auto` in `policies.md` if you want the agent to work in the sandbox without asking.
-
-If Docker is not running, commands fail with a message. They never fall back to running on your computer.
-
-## Small models and the context window
-
-Every request has to fit in the model's context window. OpenHermes plans for that on each call:
-
-| Part | What it is | Typical size |
-|---|---|---|
-| Fixed | Instructions, memory, skills list, tool list | About 1,200 tokens with the built-in tools; up to about 2,700 when `MEMORY.md` and `USER.md` are full |
-| Reserve | Kept free for the model's answer | 1,024 tokens |
-| Conversation | Earlier turns, plus this turn's messages and tool results | Whatever is left |
-
-When the conversation part runs short, space is freed in this order, and nothing is deleted from the stored conversation:
-
-1. Tool results from earlier turns are replaced by a one-line placeholder.
-2. This turn's older tool results likewise, keeping the latest two.
-3. Whole earlier turns are left out, oldest first.
-4. If that is still not enough, the latest tool result is cut short.
-
-A single tool result may take at most 40% of the room, so reading one large file cannot fill the window.
-
-Between turns, once a conversation has outgrown the window, the older half is replaced by a summary the model writes (`session.summarize`). The summary is shown to the model as "Earlier in this conversation". The full text stays in the session note in the vault and in search. Those turns are reviewed for learning first.
-
-**Set the window correctly.** With your own model server, `provider.context_tokens` in `vault\System\config.md` must match the window the server really gives the model. If the server says a request was too long anyway, it is retried once with half the room. `openhermes doctor` shows how the window is divided and warns when under a quarter is left for the conversation.
-
-Token counts are estimated from text length until the model server reports real ones; from then on the estimate is tuned to that model.
-
-## How keys are stored
-
-Bot tokens and API keys you store with `openhermes secret set` are encrypted in `secrets\keys.enc.json`.
-
-| System | Protection |
-|---|---|
-| Windows | Sealed for your Windows account by Windows itself. Nothing to remember, and nothing to set up |
-| macOS, Linux | Encrypted with a passphrase if you set the `OPENHERMES_PASSPHRASE` environment variable; otherwise stored in plain text, and `openhermes doctor` says so |
-
-- Keys saved in plain text by an earlier version are encrypted the next time they are used, and the plain-text file is removed.
-- On Windows, the keys can only be opened by the same account on the same computer. If you copy the home folder to another computer, or reinstall Windows, store the keys again with `openhermes secret set`. Everything else in the folder carries over.
-- `openhermes secret list` shows the names of stored keys and how they are protected. It never prints a value.
 
 ## Scheduled work
 
@@ -394,10 +347,13 @@ The agent cannot edit `policies.md`, anything in `secrets\` or `runtime\`, or th
 
 ## Known gaps
 
-- **Windows has only been exercised by the automated tests**, which run on every push. The install steps, the terminal chat and the gateway have not been used by a person on Windows.
+- **Windows has only been exercised by the automated tests**, which run on every push. They run the installer, an update, the startup entry and the uninstaller on a Windows machine, but the terminal chat and the gateway have not been used by a person on Windows.
+- **No release has been published yet.** Until one is, the installer builds from source and `openhermes update` reports that nothing is published; run the installer again to update. Publishing is done by pushing a version tag, which runs `.github/workflows/release.yml`. That workflow has never run.
+- **There is no installer for macOS or Linux,** and no start at login on macOS. Install by hand there; `update` and the launcher work the same way.
 - **Nothing has been run against a real model, or the real Telegram, Discord or Slack services.** The agent loop is tested against a scripted stand-in, and the channels against local stand-ins for both services. `eval` measures a real model.
 - **The local model download is untested.** `model install` was written without access to GitHub or Hugging Face, so the first real run may need a fix. Pointing `provider.base_url` at Ollama or LM Studio does not depend on it.
-- **Commands are not sandboxed by default.** With `backend.type: local`, a shell command can touch any path, including the settings files the agent's file tools are barred from. Commands not on the allowlist ask for approval first. Use the Docker backend to confine them.
+- **Without Docker, commands are still not confined.** The checks for that mode protect the agent's own settings from being changed, and ask before a command that names them. They do not stop a command from reading your files, including the stored keys, or from changing anything else you can change. A command can also avoid naming a file it touches; its changes to the settings are undone all the same, but reading cannot be undone. Only the sandbox confines commands.
+- **The settings guard can undo your own edit.** If you change a file in `System`, an `agent.md` or an Inbox note at the very moment a command is running on your computer, your change is put back along with anything the command did, and you are told to make it again.
 - **The Docker backend was tested on Linux only**, with a real Docker daemon and an Alpine image. It has not been run with Docker Desktop on Windows, and the default image `python:3.12-slim` could not be downloaded in the test environment.
 - **The SSH backend was tested against a stand-in**, not a real remote machine. When a command there is stopped at its time limit, programs it had started may keep running on that machine, depending on its `timeout` program.
 - **The scanner matches known patterns.** It catches the common attack shapes and is not a guarantee. Read an imported skill before trusting it.
@@ -411,12 +367,12 @@ The agent cannot edit `policies.md`, anything in `secrets\` or `runtime\`, or th
 - **Whether learned skills help is unmeasured.** `bench` is the instrument for it and has only been run with a simulated model. Its four task types are small and synthetic, so a result there is an indication, not proof for your own work.
 - **How well a real model reviews conversations is unmeasured.** The review logic is tested with scripted replies. A small local model may save too much, too little, or badly worded skills; check the first few results in `Inbox` and `openhermes history`.
 - **Similar skills are not merged.** The cleanup archives unused skills but does not combine two that overlap.
-- **One turn at a time.** Messages from different chats queue behind each other, and a turn waiting for an approval holds the queue until you answer or the time limit (5 minutes by default) passes.
-- **The gateway does not start with Windows.** Run `openhermes gateway start` after logging in.
+- **The model is still one at a time by default.** Conversations no longer wait for each other, but requests to the model are handed over one by one (`provider.max_parallel: 1`), because a single local model answers one request at a time anyway. While one chat's answer is being generated, another chat's request waits for it. Raise the setting for a cloud model or a server set up for parallel requests.
+- **Starting at login is off unless you ask for it** (`openhermes autostart on`, or `-Autostart` when installing). A console window may flash briefly at login.
 - **Missed schedules are not caught up.** A job due while the gateway was off is skipped, except a one-time `at` job less than a day late.
 - **Only text messages** are handled in chats; images, voice and files are ignored.
 - **Key encryption has limits.** It protects stored keys when the folder is copied, backed up, synced or read from another account. It does not protect them from a program running as you, which can ask Windows to open them the same way OpenHermes does. The gateway's own access token in `secrets\gateway-token` is not encrypted; it only works on this computer.
-- **Node.js and git are installed outside the home folder.** A portable bundle is planned.
+- **The private Node.js is checked against the checksum published next to it,** which catches a damaged download, not a compromised download site.
 - Approvals for actions during a conversation (running a command, importing a file) are still asked live in the chat, not through `Inbox\`.
 
 ## Development
@@ -424,6 +380,14 @@ The agent cannot edit `policies.md`, anything in `secrets\` or `runtime\`, or th
 ```bash
 npm test
 ```
+
+To build the package the installer downloads (`release/openhermes.zip`):
+
+```bash
+node scripts/package.mjs
+```
+
+To publish a release, set the version in `package.json`, then either push a tag with the same number, for example `v0.2.0`, or run the Release workflow by hand on `main` from the Actions tab. It tests, packages and publishes.
 
 ## License
 

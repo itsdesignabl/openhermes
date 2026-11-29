@@ -62,6 +62,7 @@ provider:
   api_key_secret: ""
   temperature: 0.2
   context_tokens: 8192        # the model's context window when base_url is set; must match the model server
+  max_parallel: 1             # requests sent to the model at the same time; raise for a cloud model
 local_model:
   file: ""
   port: 18790
@@ -75,7 +76,7 @@ memory:
 session:
   summarize: true             # when earlier turns no longer fit the model, keep a summary of them
 backend:
-  type: local                 # local | docker | ssh : where shell commands run
+  type: auto                  # auto | docker | local | ssh : where shell commands run
   docker:
     image: python:3.12-slim
     network: bridge           # none = commands have no internet access
@@ -125,7 +126,7 @@ Edit the properties above. Changes are picked up without a restart.
 
 - \`provider\`: which model endpoint to talk to. \`context_tokens\` must match the window your model server actually gives the model (in Ollama, its context length setting). The agent fits each request into it: older tool results and turns are left out or summarised when space runs short.
 - \`local_model\`: the model file in \`models/\` and how the bundled server runs it.
-- \`backend\`: where shell commands run. \`docker\` runs them in a container that sees only the workspace folder and, read-only, the vault. It needs Docker Desktop. \`ssh\` runs them on another machine.
+- \`backend\`: where shell commands run. \`auto\` uses a Docker container when Docker is running: it sees only the workspace folder and, read-only, the vault. When Docker is not running, commands run on this computer and you are warned. \`docker\` insists on the container, \`local\` accepts running without one, \`ssh\` runs commands on another machine.
 - \`hooks\`: programs run before or after a turn or tool call. They start in the \`runtime\` folder, receive JSON on standard input, and can refuse or change the action.
 - \`external_plugins\`: plugins written in any language. See \`docs/PLUGINS.md\` in the program folder.
 - \`mcp_servers\`: tool servers that speak the Model Context Protocol. Give each a \`name\` and either a \`command\` (a local program) or a \`url\` (with \`token_secret\` naming a stored key). \`tools: [a, b]\` limits which of its tools are offered. The agent asks before using a tool until you answer "always".
@@ -208,13 +209,49 @@ export function scaffold(home: Home): { created: string[] } {
       created.push(rel);
     }
   }
-  const launcher = path.join(home.root, process.platform === "win32" ? "openhermes.cmd" : "openhermes.sh");
-  if (!fs.existsSync(launcher)) {
-    const body =
-      process.platform === "win32"
-        ? `@echo off\r\nset "OPENHERMES_HOME=%~dp0."\r\nnode "%~dp0runtime\\dist\\src\\cli.js" %*\r\n`
-        : `#!/bin/sh\nd="$(cd "$(dirname "$0")" && pwd)"\nOPENHERMES_HOME="$d" exec node "$d/runtime/dist/src/cli.js" "$@"\n`;
-    fs.writeFileSync(launcher, body, { mode: 0o755 });
-  }
+  writeLauncher(home);
   return { created };
+}
+
+export function launcherPath(home: Home): string {
+  return path.join(home.root, process.platform === "win32" ? "openhermes.cmd" : "openhermes.sh");
+}
+
+/**
+ * The `openhermes` command: a small script in the home folder. It uses the copy
+ * of Node.js the installer put in <home>/node when there is one, otherwise the
+ * one on the PATH. It is program, not data, so it is rewritten when it changes.
+ */
+export function writeLauncher(home: Home): void {
+  const body =
+    process.platform === "win32"
+      ? [
+          "@echo off",
+          "setlocal",
+          'set "OPENHERMES_HOME=%~dp0."',
+          'set "OPENHERMES_NODE=%~dp0node\\node.exe"',
+          'if not exist "%OPENHERMES_NODE%" set "OPENHERMES_NODE=node"',
+          '"%OPENHERMES_NODE%" "%~dp0runtime\\dist\\src\\cli.js" %*',
+          "",
+        ].join("\r\n")
+      : [
+          "#!/bin/sh",
+          'd="$(cd "$(dirname "$0")" && pwd)"',
+          'n="$d/node/bin/node"',
+          '[ -x "$n" ] || n=node',
+          'OPENHERMES_HOME="$d" exec "$n" "$d/runtime/dist/src/cli.js" "$@"',
+          "",
+        ].join("\n");
+  const file = launcherPath(home);
+  let current = "";
+  try {
+    current = fs.readFileSync(file, "utf8");
+  } catch {}
+  if (current !== body) fs.writeFileSync(file, body, { mode: 0o755 });
+}
+
+/** The Node.js program to start background work with: the bundled copy if the installer added one. */
+export function nodeProgram(home: Home): string {
+  const bundled = process.platform === "win32" ? path.join(home.root, "node", "node.exe") : path.join(home.root, "node", "bin", "node");
+  return fs.existsSync(bundled) ? bundled : process.execPath;
 }

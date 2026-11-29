@@ -302,7 +302,8 @@ export class App {
     const field = action === "mcp.call" ? "mcp_allowlist" : "command_allowlist";
     try {
       const file = policiesPath(this.home);
-      const note = parseNote<Record<string, any>>(fs.readFileSync(file, "utf8"));
+      // built on the guard's copy: a command running in another conversation may have changed the live file
+      const note = parseNote<Record<string, any>>(this.guard.readControl(file));
       const list: string[] = Array.isArray(note.data[field]) ? note.data[field].map(String) : [];
       if (list.includes(key)) return;
       note.data[field] = [...list, key];
@@ -376,6 +377,8 @@ export class App {
    */
   recordWrite(abs: string, turn?: TurnState): void {
     this.watcher?.markAgentWrite(abs);
+    // A command running in another conversation must not put this write back.
+    this.guard.note(abs);
     if (turn) turn.files.add(abs);
     else this.history.touch(abs);
     try {

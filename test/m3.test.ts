@@ -363,25 +363,25 @@ test("ssh backend: the command reaches the remote shell intact, in the work fold
 });
 
 test("a time limit stops the command and anything it started", { skip: process.platform === "win32" ? "uses a POSIX shell" : false }, async () => {
-  const marker = path.join(os.tmpdir(), `oh-timeout-${process.pid}-${Date.now()}`);
+  const base = path.join(os.tmpdir(), `oh-timeout-${process.pid}-${Date.now()}`);
+  const pidFile = `${base}.pid`;
+  const survived = `${base}.survived`;
   const started = Date.now();
   let pid = 0;
   try {
-    // `wait` holds the shell open, so the time limit is what ends it. $! is the sleep it started.
-    const result = await exec(`sleep 30 & echo $! > ${JSON.stringify(marker)}; wait`, [], { shell: true, timeoutS: 1 });
+    // The background program writes a file two seconds in, after the one-second limit. If the limit
+    // stopped it, that file never appears. Checking what it does, not whether its process id still
+    // exists, also holds where a stopped process lingers unreaped, as in some containers.
+    // `wait` holds the shell open, so the time limit is what ends it.
+    const command = `(sleep 2; echo yes > ${JSON.stringify(survived)}) & echo $! > ${JSON.stringify(pidFile)}; wait`;
+    const result = await exec(command, [], { shell: true, timeoutS: 1 });
     assert.ok(Date.now() - started < 5000, "returned when the time limit hit");
     assert.equal(result.code, null);
     assert.match(result.output, /exceeded 1s/);
-    pid = Number(fs.readFileSync(marker, "utf8").trim());
-    let alive = true;
-    try {
-      process.kill(pid, 0);
-    } catch {
-      alive = false;
-    }
-    assert.equal(alive, false, "the program the command started was still running after the time limit");
+    pid = Number(fs.readFileSync(pidFile, "utf8").trim());
+    await new Promise((r) => setTimeout(r, 2500));
+    assert.equal(fs.existsSync(survived), false, "the program the command started was still running after the time limit");
   } finally {
-    fs.rmSync(marker, { force: true });
     if (pid) {
       try {
         process.kill(pid, "SIGKILL");
@@ -389,6 +389,8 @@ test("a time limit stops the command and anything it started", { skip: process.p
         // already gone
       }
     }
+    fs.rmSync(pidFile, { force: true });
+    fs.rmSync(survived, { force: true });
   }
 });
 

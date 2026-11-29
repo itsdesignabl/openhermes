@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import type { PolicyAction } from "../kernel/config.js";
+import { mentionsControlFiles } from "../kernel/guard.js";
 import { ContainmentError } from "../kernel/home.js";
 import { effectiveTrust } from "../learning/scanner.js";
 import { formatNote } from "../vault/frontmatter.js";
@@ -17,10 +18,24 @@ export function writeAtomic(file: string, content: string | Buffer): void {
   fs.renameSync(tmp, file);
 }
 
-/** Which policy governs a write to this path. */
+/** Home-relative path of where `abs` really is, after symlinks and junctions, in lower case. */
+function realHomePath(ctx: ToolContext, abs: string): string {
+  return path.relative(ctx.home.realpath(ctx.home.root), ctx.home.realpath(abs)).split(path.sep).join("/").toLowerCase();
+}
+
+/** Stored keys and the gateway token. The check uses the path after links are followed, with case folded. */
+function isSecrets(rel: string): boolean {
+  return rel === "secrets" || rel.startsWith("secrets/");
+}
+
+function assertNotSecret(ctx: ToolContext, abs: string): void {
+  if (isSecrets(realHomePath(ctx, abs))) throw new Error("Secrets cannot be read.");
+}
+
+/** Which policy governs a write to this path. The directory that is really written decides, not the name the caller used. */
 function writeAction(ctx: ToolContext, abs: string): PolicyAction | null {
-  const rel = path.relative(ctx.home.vault, abs).split(path.sep).join("/");
-  if (rel.startsWith("..")) return null; // workspace/ and other home areas: no approval needed
+  const rel = path.relative(ctx.home.realpath(ctx.home.vault), ctx.home.realpath(abs)).split(path.sep).join("/");
+  if (rel.startsWith("..") || path.isAbsolute(rel)) return null; // workspace/ and other home areas: no approval needed
   if (rel.startsWith("Memory/")) return "memory.edit";
   if (rel.startsWith("Skills/")) {
     const skillDir = path.join(ctx.home.vault, "Skills", rel.split("/")[1] ?? "");
@@ -40,14 +55,16 @@ function hasScripts(dir: string): boolean {
  * settings and policies (System/), per-agent settings (agent.md), the Inbox, or the vault history.
  */
 function protectSystem(ctx: ToolContext, abs: string): void {
-  const rel = path.relative(ctx.home.root, abs).split(path.sep).join("/");
-  const lower = rel.toLowerCase();
+  const shown = path.relative(ctx.home.root, abs).split(path.sep).join("/");
+  // Decide from the path after links are followed. A link inside the workspace can point at
+  // secrets or at a file the agent is not allowed to change, and the name it was given would not say so.
+  const lower = realHomePath(ctx, abs);
   const writable = lower.startsWith("vault/") || lower.startsWith("workspace/");
   const controlled =
     lower.startsWith("vault/system/") || lower.startsWith("vault/inbox/") || lower.startsWith("vault/.git/") || lower.startsWith("vault/.obsidian/") ||
     /^vault\/agents\/[^/]+\/agent\.md$/.test(lower);
   if (!writable || controlled) {
-    throw new Error(`The agent may not change ${rel}. Ask the user to edit it.`);
+    throw new Error(`The agent may not change ${shown}. Ask the user to edit it.`);
   }
 }
 
@@ -58,7 +75,7 @@ const readFile = defineTool({
   schema: z.object({ path: z.string() }),
   async run({ path: p }, ctx) {
     const abs = resolveUserPath(ctx, p);
-    if (ctx.home.display(abs).startsWith("secrets/")) throw new Error("Secrets cannot be read.");
+    assertNotSecret(ctx, abs);
     if (!fs.existsSync(abs)) throw new Error(`No such file: ${p}`);
     if (fs.statSync(abs).isDirectory()) throw new Error(`${p} is a folder. Use list_files.`);
     const text = fs.readFileSync(abs, "utf8");
@@ -73,6 +90,7 @@ const listFiles = defineTool({
   schema: z.object({ path: z.string().default(".") }),
   async run({ path: p }, ctx) {
     const abs = resolveUserPath(ctx, p);
+    assertNotSecret(ctx, abs);
     if (!fs.existsSync(abs)) throw new Error(`No such folder: ${p}`);
     const entries = fs
       .readdirSync(abs, { withFileTypes: true })
@@ -106,13 +124,19 @@ const editFile = defineTool({
     const abs = resolveUserPath(ctx, p);
     protectSystem(ctx, abs);
     if (!fs.existsSync(abs)) throw new Error(`No such file: ${p}`);
-    const text = fs.readFileSync(abs, "utf8"); // re-read at edit time: never overwrite a newer user edit
-    const count = text.split(old_text).length - 1;
-    if (count === 0) throw new Error("old_text was not found in the file. Read the file again and copy the text exactly.");
-    if (count > 1) throw new Error(`old_text appears ${count} times. Include more surrounding text so it is unique.`);
+    const find = () => {
+      const text = fs.readFileSync(abs, "utf8");
+      const count = text.split(old_text).length - 1;
+      if (count === 0) throw new Error("old_text was not found in the file. Read the file again and copy the text exactly.");
+      if (count > 1) throw new Error(`old_text appears ${count} times. Include more surrounding text so it is unique.`);
+      return text;
+    };
+    find(); // fail early, before asking anyone for approval
     const action = writeAction(ctx, abs);
     if (action) await ctx.policy.check(action, `edit ${ctx.home.display(abs)}`);
-    writeAtomic(abs, text.replace(old_text, () => new_text));
+    // Read again at the moment of writing: while approval was pending, the user or another
+    // conversation may have changed the file, and that change must not be overwritten.
+    writeAtomic(abs, find().replace(old_text, () => new_text));
     ctx.wrote(abs);
     return `Edited ${ctx.home.display(abs)}.`;
   },
@@ -236,9 +260,22 @@ const runCommand = defineTool({
     const blocked = unapprovedSkillIn(ctx, command);
     if (blocked) throw new Error(`The skill '${blocked}' has not been approved by the user, so nothing from its folder may be run. Tell the user; they can approve it with: openhermes skills trust ${blocked}`);
     const action: PolicyAction = ctx.policy.isAllowlisted(command) ? "command.allowlisted" : ctx.backend.sandboxed ? "command.sandboxed" : "command.other";
-    await ctx.policy.check(action, `run${ctx.backend.name === "local" ? "" : ` (${ctx.backend.name})`}: ${command}`, command);
-    const result = await ctx.backend.run(command, timeout_s);
-    return `exit code ${result.code ?? "none"}\n${result.output || "(no output)"}`;
+    const label = `run${ctx.backend.name === "local" ? "" : ` (${ctx.backend.name})`}: ${command}`;
+    if (!ctx.backend.vaultWritable) {
+      await ctx.policy.check(action, label, command);
+      const result = await ctx.backend.run(command, timeout_s);
+      return `exit code ${result.code ?? "none"}\n${result.output || "(no output)"}`;
+    }
+    // The command can reach the vault. One that names the agent's own settings, approvals or keys is
+    // always shown to the user first, whatever the policy or allowlist says.
+    if (mentionsControlFiles(ctx.home, command)) await ctx.policy.ask(action, `${label}\n(This command refers to the agent's own settings, approvals or keys.)`);
+    else await ctx.policy.check(action, label, command);
+    // Whatever it names, its effect on those files is undone.
+    const { result, restored } = await ctx.guard.run(() => ctx.backend.run(command, timeout_s));
+    const note = restored.length
+      ? `\n\nThe command changed files that control the agent (${restored.join(", ")}). Those changes were undone: only the user can change them.`
+      : "";
+    return `exit code ${result.code ?? "none"}\n${result.output || "(no output)"}${note}`;
   },
 });
 

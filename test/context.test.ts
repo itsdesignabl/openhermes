@@ -264,10 +264,10 @@ test("summarising leaves the newest turn in the session when that turn is too bi
     try {
       const budget = app.describeContext();
       await app.send("The deadline is Friday");
-      await app.enqueue(async () => {});
+      await app.idle();
       const pasted = "Pasted survey notes. ".repeat(Math.ceil(budget.conversationChars / 20));
       await app.send(pasted);
-      await app.enqueue(async () => {});
+      await app.idle();
 
       const session = app.session;
       assert.equal(session.history[0]!.content, pasted, "the turn that just happened is not replaced by the summary");
@@ -299,7 +299,7 @@ test("one oversized turn is summarised beside the messages, not deleted", async 
       const budget = app.describeContext();
       const pasted = "Pasted survey notes. ".repeat(Math.ceil(budget.conversationChars / 20));
       await app.send(pasted);
-      await app.enqueue(async () => {});
+      await app.idle();
       assert.equal(app.session.history[0]!.content, pasted);
       assert.equal(app.session.summary, "The survey is due on Friday.");
 

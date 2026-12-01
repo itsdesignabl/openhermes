@@ -45,7 +45,7 @@ Everything the agent knows and does lives as Markdown in a local vault you can o
 - **Sandboxed commands:** with `backend.type: docker` the agent's shell commands run in a container that sees only the workspace folder and, read-only, the vault. Your keys, the program and the rest of the computer are not visible to it
 - **Commands on another machine:** `backend.type: ssh` runs them over SSH
 - **"Always" for commands:** when asked to approve a command you can answer always, which adds it to the allowlist
-- **Skill import with a scanner:** `skills import <folder>` copies a skill in, checks every file for known attack patterns, and holds it for review. The agent can read a skill under review but cannot run anything from it until you approve it. If its files change later, it goes back under review
+- **Skill import with a scanner:** `skills import <folder>` copies a skill in, checks every file for known attack patterns, and holds it for review. The agent can read a skill under review but cannot run anything from it until you approve it (outside the sandbox backend this is a check of the command text, which catches the usual ways of naming the folder but not every shell trick). If its files change later, it goes back under review
 - **Hooks:** small programs in any language that run before or after a turn or tool call and can refuse or change it
 - **Plugins in any language:** a separate program that adds tools and hooks over a simple JSON protocol. See [docs/PLUGINS.md](docs/PLUGINS.md) and the Python examples in `examples/`
 - **Settings are off limits to the agent:** it can no longer edit anything in `vault\System\` or an agent's `agent.md`

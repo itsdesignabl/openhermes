@@ -260,6 +260,55 @@ test("import vault: copies notes into Imports, leaving out settings, history and
   }
 });
 
+test("import vault --dry-run says what would be copied and changes nothing", async () => {
+  const { home, outside, cleanup } = tempHome();
+  const lines: string[] = [];
+  const log = console.log;
+  console.log = (...a: unknown[]) => void lines.push(a.join(" "));
+  try {
+    const src = path.join(outside, "notes");
+    w(path.join(src, "a.md"), "# A\n");
+    w(path.join(src, "sub", "b.md"), "# B\n");
+    w(path.join(src, ".obsidian", "app.json"), "{}");
+    const before = snapshot(home.root);
+    assert.equal(await main(["--home", home.root, "import", "vault", src, "--dry-run"]), 0);
+    assert.equal(lines.join("\n"), "Dry run: nothing was written. 2 files would be copied to vault/Imports/notes.");
+    assert.deepEqual(snapshot(home.root), before, "no files copied and no commit made");
+    assert.ok(!fs.existsSync(path.join(home.vault, "Imports", "notes")));
+    // the real import copies the same files the dry run counted
+    lines.length = 0;
+    assert.equal(await main(["--home", home.root, "import", "vault", src]), 0);
+    assert.match(lines[0]!, /^Copied 2 files to vault\/Imports\/notes\./);
+  } finally {
+    console.log = log;
+    cleanup();
+  }
+});
+
+test("import vault: a linked folder imports what it points to, and a folder holding the home is refused", { skip: process.platform === "win32" ? "uses a symlink to a folder" : false }, () => {
+  const { home, outside, cleanup } = tempHome();
+  try {
+    const real = path.join(outside, "real-notes");
+    w(path.join(real, "a.md"), "# A\n");
+    w(path.join(real, "b.md"), "# B\n");
+    const link = path.join(outside, "notes-link");
+    fs.symlinkSync(real, link);
+    // the dry run and the real import agree, and both follow the link
+    assert.equal(importVault(home, link, { dryRun: true }).files, 2);
+    const r = importVault(home, link);
+    assert.equal(r.files, 2);
+    assert.equal(fs.readFileSync(path.join(r.dest, "a.md"), "utf8"), "# A\n");
+    // a leftover note from an earlier copy of the same name is not overwritten
+    fs.rmSync(r.dest, { recursive: true });
+    const again = importVault(home, link, { dryRun: true });
+    assert.notEqual(again.dest, r.dest, "the name whose source note is still there is not reused");
+    // a folder that holds the home folder would copy the vault into itself
+    assert.throws(() => importVault(home, path.dirname(home.root), { dryRun: true }), /contains the OpenHermes home folder/);
+  } finally {
+    cleanup();
+  }
+});
+
 // ---------- tool servers (MCP) ----------
 
 const MCP_STDIO = `
@@ -512,6 +561,27 @@ test("slack: a rejected or missing token stops the channel with the reason", asy
     await none.until(() => channel2.state !== "connecting");
     assert.match(channel2.state, /Slack rejected the bot token|no app token\. Run: openhermes secret set slack_app_token/);
   } finally {
+    await srv.close();
+  }
+});
+
+test("slack: an event that fails to be handled is dropped on its own, keeping the connection", async () => {
+  const srv = await fakeSlack();
+  const { ctx, inbound, logs, until } = slackContext(srv.url, { slack_bot_token: "xoxb-BOT", slack_app_token: "xapp-APP" });
+  const deliver = ctx.onMessage;
+  ctx.onMessage = (m) => {
+    if (m.text === "hello") throw new Error("boom");
+    deliver(m);
+  };
+  const channel = new SlackChannel(ctx);
+  try {
+    await channel.start();
+    await until(() => inbound.length === 1);
+    assert.equal(inbound[0]!.text, "lunch?", "the next event on the same connection still arrives");
+    assert.equal(srv.connections(), 1);
+    assert.ok(logs.includes("warn: Slack could not handle an event: boom"));
+  } finally {
+    await channel.stop();
     await srv.close();
   }
 });

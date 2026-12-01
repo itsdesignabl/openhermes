@@ -39,37 +39,59 @@ async function healthy(port: number): Promise<boolean> {
 /** Runs the bundled llama.cpp server from runtime/llama with a model from models/. Loopback only. */
 export class LocalModel {
   private child?: ChildProcess;
+  /** The start in progress, which concurrent callers share instead of starting a second server. */
+  private starting?: Promise<string>;
+  /** Counts calls to `stop`, so a start that was waiting when the gateway stopped does not spawn afterwards. */
+  private stops = 0;
   constructor(private home: Home, private config: () => Config) {}
 
   get baseUrl(): string {
     return `http://127.0.0.1:${this.config().local_model.port}/v1`;
   }
 
-  async ensureRunning(onStatus: (msg: string) => void = () => {}): Promise<string> {
+  ensureRunning(onStatus: (msg: string) => void = () => {}): Promise<string> {
+    // Two first messages can arrive together (two chats, or a chat and a heartbeat). A second
+    // server could not take the port, so its turn would fail, and it would replace `child`.
+    if (this.starting) return this.starting;
+    const starting = this.start(onStatus).finally(() => {
+      if (this.starting === starting) this.starting = undefined;
+    });
+    this.starting = starting;
+    return starting;
+  }
+
+  private async start(onStatus: (msg: string) => void): Promise<string> {
     const cfg = this.config().local_model;
+    const stops = this.stops;
     if (await healthy(cfg.port)) return this.baseUrl;
-    const bin = findServerBinary(this.home);
-    if (!bin) throw new Error("The local model server is not installed. Run: openhermes model install --server");
-    const model = findModelFile(this.home, this.config());
-    if (!model) {
-      throw new Error(
-        "No model file found. Put one .gguf file in the models folder (openhermes model install --url <link>), or set local_model.file in System/config.md.",
+    if (stops !== this.stops) throw new Error("The local model was stopped.");
+    const logDir = path.join(this.home.data, "logs");
+    let child = this.child;
+    // A server started earlier that is still running (busy, or still loading) is waited for.
+    // Only one that has exited is replaced, so `stop` always reaches the server that runs.
+    if (!child || child.exitCode !== null || child.signalCode !== null) {
+      const bin = findServerBinary(this.home);
+      if (!bin) throw new Error("The local model server is not installed. Run: openhermes model install --server");
+      const model = findModelFile(this.home, this.config());
+      if (!model) {
+        throw new Error(
+          "No model file found. Put one .gguf file in the models folder (openhermes model install --url <link>), or set local_model.file in System/config.md.",
+        );
+      }
+      fs.mkdirSync(logDir, { recursive: true });
+      const log = fs.openSync(path.join(logDir, "llama-server.log"), "a");
+      onStatus(`Starting local model ${path.basename(model)} …`);
+      child = this.child = spawn(
+        bin,
+        ["-m", model, "--host", "127.0.0.1", "--port", String(cfg.port), "-c", String(cfg.context_tokens), "--jinja", ...cfg.extra_args],
+        { cwd: path.dirname(bin), stdio: ["ignore", log, log], windowsHide: true },
       );
     }
-    const logDir = path.join(this.home.data, "logs");
-    fs.mkdirSync(logDir, { recursive: true });
-    const log = fs.openSync(path.join(logDir, "llama-server.log"), "a");
-    onStatus(`Starting local model ${path.basename(model)} …`);
-    this.child = spawn(
-      bin,
-      ["-m", model, "--host", "127.0.0.1", "--port", String(cfg.port), "-c", String(cfg.context_tokens), "--jinja", ...cfg.extra_args],
-      { cwd: path.dirname(bin), stdio: ["ignore", log, log], windowsHide: true },
-    );
-    let exited: number | null | undefined;
-    this.child.on("exit", (code) => (exited = code));
     const deadline = Date.now() + 300_000;
     while (Date.now() < deadline) {
-      if (exited !== undefined) throw new Error(`The model server stopped (exit code ${exited}). See ${this.home.display(path.join(logDir, "llama-server.log"))}`);
+      if (child.exitCode !== null || child.signalCode !== null) {
+        throw new Error(`The model server stopped (exit code ${child.exitCode ?? child.signalCode}). See ${this.home.display(path.join(logDir, "llama-server.log"))}`);
+      }
       if (await healthy(cfg.port)) return this.baseUrl;
       await new Promise((r) => setTimeout(r, 500));
     }
@@ -78,8 +100,10 @@ export class LocalModel {
   }
 
   stop(): void {
+    this.stops++;
     this.child?.kill();
     this.child = undefined;
+    this.starting = undefined;
   }
 }
 

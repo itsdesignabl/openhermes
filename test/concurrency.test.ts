@@ -5,8 +5,11 @@ import { test } from "node:test";
 import { App } from "../src/app.js";
 import type { Channel } from "../src/channels/types.js";
 import { Gateway } from "../src/gateway/gateway.js";
+import { loadConfig } from "../src/kernel/config.js";
 import { Gate } from "../src/kernel/gate.js";
+import { LocalModel } from "../src/model/local.js";
 import type { ChatMessage, ChatResult, Provider } from "../src/provider/openai.js";
+import net from "node:net";
 import { tempHome } from "./helpers.js";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -360,6 +363,67 @@ test("idle resolves only when every conversation and all background work has fin
     await app.idle(); // nothing running: returns at once
   } finally {
     await app.stop();
+    cleanup();
+  }
+});
+
+test("two first messages share one start of the local model server, and stop reaches it", { skip: process.platform === "win32" }, async () => {
+  const { home, cleanup } = tempHome();
+  try {
+    const port = await new Promise<number>((resolve) => {
+      const probe = net.createServer().listen(0, "127.0.0.1", () => {
+        const { port } = probe.address() as net.AddressInfo;
+        probe.close(() => resolve(port));
+      });
+    });
+    fs.writeFileSync(path.join(home.vault, "System", "config.md"), `---\n${JSON.stringify({ local_model: { port } })}\n---\n`);
+    fs.writeFileSync(path.join(home.models, "tiny.gguf"), "");
+    // A stand-in for llama-server that takes a while to load, as a real model does, and records each start.
+    const dir = path.join(home.runtime, "llama");
+    fs.mkdirSync(dir, { recursive: true });
+    const starts = path.join(dir, "starts.txt");
+    fs.writeFileSync(
+      path.join(dir, "llama-server"),
+      `#!${process.execPath}
+const fs = require("node:fs"), http = require("node:http");
+fs.appendFileSync(${JSON.stringify(starts)}, process.pid + "\\n");
+const port = Number(process.argv[process.argv.indexOf("--port") + 1]);
+setTimeout(() => {
+  const server = http.createServer((_req, res) => res.end("ok"));
+  server.on("error", () => process.exit(1));
+  server.listen(port, "127.0.0.1");
+}, 1500);
+`,
+      { mode: 0o755 },
+    );
+    const local = new LocalModel(home, () => loadConfig(home));
+    try {
+      const urls = await Promise.all([local.ensureRunning(), local.ensureRunning()]);
+      assert.deepEqual(urls, [local.baseUrl, local.baseUrl]);
+      const pids = fs.readFileSync(starts, "utf8").trim().split("\n").map(Number);
+      assert.equal(pids.length, 1, "one server was started");
+      local.stop();
+      const alive = (pid: number) => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      for (let i = 0; i < 100 && pids.some(alive); i++) await sleep(20);
+      assert.ok(!pids.some(alive), "no server is left running after stop");
+    } finally {
+      local.stop();
+      for (const pid of fs.existsSync(starts) ? fs.readFileSync(starts, "utf8").trim().split("\n").map(Number) : []) {
+        try {
+          process.kill(pid);
+        } catch {
+          // already gone
+        }
+      }
+    }
+  } finally {
     cleanup();
   }
 });

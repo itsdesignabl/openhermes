@@ -133,6 +133,8 @@ export async function runEval(realHome: Home, opts: { provider?: Provider; only?
   const runRoot = path.join(realHome.data, "eval", new Date().toISOString().replace(/[:.]/g, "-"));
   const report: EvalReport = { passed: 0, total: 0, results: [] };
   const cases = CASES.filter((c) => !opts.only || c.name.includes(opts.only));
+  // Without this check a run with no cases would end trying to write its report into a folder that was never made.
+  if (!cases.length) throw new Error(`No case matches '${opts.only}'. Available: ${CASES.map((c) => c.name).join(", ")}`);
 
   // The throwaway homes have no model of their own: they share the real home's provider.
   let owner: App | undefined;

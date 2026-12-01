@@ -402,6 +402,7 @@ test("evaluation harness scores cases and stays inside the home folder", async (
     const fail = await runEval(home, { provider: lazy, only: "write a file" });
     assert.deepEqual([fail.passed, fail.total], [0, 1]);
     assert.ok(fs.existsSync(path.join(home.data, "eval")));
+    await assert.rejects(runEval(home, { provider: lazy, only: "nosuchcase" }), /No case matches 'nosuchcase'\. Available: answer without tools, read a file, write a file/);
   } finally {
     cleanup();
   }

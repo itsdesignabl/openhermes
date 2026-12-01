@@ -8,6 +8,10 @@ export interface Note<T = Record<string, unknown>> {
 const FM = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/;
 
 export function parseNote<T = Record<string, unknown>>(text: string): Note<T> {
+  // Some Windows editors save a byte order mark first, and reading as utf8 keeps it. Without
+  // this the frontmatter would not match and its settings would be ignored without a word.
+  // Notes are written back without it, which every editor reads the same.
+  text = text.replace(/^\uFEFF/, "");
   const m = FM.exec(text);
   if (!m) return { data: {} as T, body: text };
   const data = (YAML.parse(m[1] ?? "") ?? {}) as T;

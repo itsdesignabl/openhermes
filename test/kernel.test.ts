@@ -62,6 +62,22 @@ test("frontmatter round-trips", () => {
   assert.deepEqual(parseNote("no frontmatter").data, {});
 });
 
+test("frontmatter after a byte order mark is read, and written back without it", () => {
+  const note = parseNote("\uFEFF---\nagent: x\n---\nbody");
+  assert.deepEqual(note.data, { agent: "x" });
+  assert.equal(note.body, "body");
+  assert.equal(parseNote("\uFEFF---\r\nagent: x\r\n---\r\nbody").data.agent, "x");
+  assert.equal(parseNote("\uFEFFno frontmatter").body, "no frontmatter");
+  assert.ok(formatNote(note.data, note.body).startsWith("---\n"));
+  const { home, cleanup } = tempHome();
+  try {
+    fs.writeFileSync(path.join(home.vault, "System", "policies.md"), "\uFEFF---\npolicies:\n  command.other: deny\n---\n");
+    assert.equal(loadPolicies(home).policies["command.other"], "deny");
+  } finally {
+    cleanup();
+  }
+});
+
 test("policy: auto, ask and deny; allowlist rejects chained commands", async () => {
   const asked: string[] = [];
   let answer = true;

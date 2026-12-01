@@ -420,11 +420,11 @@ export class App {
       guard: this.guard,
       agentName: agent,
       userText,
-      wrote: (abs) => {
+      wrote: (abs, created) => {
         const rel = path.relative(this.home.vault, abs).split(path.sep).join("/");
         if (skillPath.test(rel)) {
           try {
-            stampSkill(abs, { agent, session: sessionFile });
+            stampSkill(abs, { agent, session: sessionFile }, created === true);
           } catch {
             // a skill file without readable properties is left as the agent wrote it
           }

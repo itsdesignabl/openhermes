@@ -152,9 +152,10 @@ const writeFile = defineTool({
     if (action) await ctx.policy.check(action, `write ${ctx.home.display(abs)}`);
     // the file as it is now, after any approval: the user may have approved or blocked the skill meanwhile
     const before = () => (fs.existsSync(abs) ? fs.readFileSync(abs, "utf8") : undefined);
+    const created = !fs.existsSync(abs);
     const { text, note } = guardSkillTrust(ctx, abs, before, content);
     writeAtomic(abs, text);
-    ctx.wrote(abs);
+    ctx.wrote(abs, created);
     return `Wrote ${ctx.home.display(abs)} (${text.length} characters).${note}`;
   },
 });

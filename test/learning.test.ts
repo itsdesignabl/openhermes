@@ -4,7 +4,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { App } from "../src/app.js";
 import { Gateway } from "../src/gateway/gateway.js";
-import { dropDuplicateLines, readUsage } from "../src/learning/curator.js";
+import { curate, dropDuplicateLines, readUsage } from "../src/learning/curator.js";
 import { listInbox } from "../src/learning/inbox.js";
 import { hasExecutableSteps, looksLikeSecret, skillSlug } from "../src/learning/proposals.js";
 import { parseNote } from "../src/vault/frontmatter.js";
@@ -384,6 +384,40 @@ test("skills the agent writes in a conversation are stamped; reading a skill cou
       const system = (provider.seen[0]!.messages[0] as any).content as string;
       assert.match(system, /imported-one: Something \[not yet approved: you may read it, but do not run commands or scripts from it\]/);
       assert.ok(!system.includes("old-one"));
+    },
+    { config: { learning: { enabled: false } } },
+  );
+});
+
+test("a skill the user wrote by hand stays the user's when the agent edits or overwrites it, and is never archived", async () => {
+  const handwritten = (name: string) => `---\nname: ${name}\ndescription: Written in Obsidian\n---\n\nCopy the folder to the backup disk.\n`;
+  await withApp(
+    [
+      {
+        calls: [
+          call("edit_file", { path: "Skills/my-backup/SKILL.md", old_text: "backup disk", new_text: "backup disk and check it" }),
+          call("write_file", { path: "Skills/my-notes/SKILL.md", content: handwritten("my-notes").replace("Copy", "Move") }),
+          call("write_file", { path: "Skills/agent-made/SKILL.md", content: "---\nname: agent-made\ndescription: The agent's own\n---\n\nSteps.\n" }),
+        ],
+      },
+      { content: "done" },
+    ],
+    async ({ app, home }) => {
+      for (const name of ["my-backup", "my-notes"]) {
+        fs.mkdirSync(v(home, `Skills/${name}`), { recursive: true });
+        fs.writeFileSync(v(home, `Skills/${name}/SKILL.md`), handwritten(name));
+      }
+      await app.send("tidy up my skills");
+      const source = (name: string) => parseNote<any>(read(home, `Skills/${name}/SKILL.md`)).data.provenance?.source;
+      assert.equal(source("my-backup"), "user", "an edit to a hand-written skill keeps it the user's");
+      assert.equal(source("my-notes"), "user", "overwriting a hand-written skill keeps it the user's");
+      assert.equal(source("agent-made"), "self", "a skill the agent created is its own");
+      assert.match(read(home, "Skills/my-backup/SKILL.md"), /and check it/);
+
+      const later = new Date(Date.now() + 61 * 86_400_000);
+      const report = await curate(home, app.config, async () => { throw new Error("no merge expected"); }, later);
+      assert.deepEqual(report.actions, ["archived the unused skill 'agent-made'"]);
+      assert.ok(fs.existsSync(v(home, "Skills/my-backup/SKILL.md")) && fs.existsSync(v(home, "Skills/my-notes/SKILL.md")));
     },
     { config: { learning: { enabled: false } } },
   );

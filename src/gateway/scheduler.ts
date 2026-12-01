@@ -144,7 +144,7 @@ export class Scheduler {
         ? nextRun(j.schedule, now)
         : j.every
           ? new Date((last?.lastRun ?? this.firstSeen.get(j.file) ?? now.getTime()) + j.every)
-          : last
+          : last && last.lastRun >= j.at!.getTime()
             ? null
             : j.at!;
       return {
@@ -199,7 +199,9 @@ export class Scheduler {
       } else if (job.every) {
         due = t - (last ?? this.firstSeen.get(job.file)!) >= job.every;
       } else if (job.at) {
-        due = last === undefined && job.at.getTime() <= t && t - job.at.getTime() < 86_400_000;
+        // Due when it has not run since its current time, so a note given a new `at:` runs again.
+        const at = job.at.getTime();
+        due = (last === undefined || last < at) && at <= t && t - at < 86_400_000;
       }
       if (!due) continue;
       this.state.jobs[job.file] = { lastRun: t, status: "running" };

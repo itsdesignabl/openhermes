@@ -382,6 +382,31 @@ test("jobs: run when due, once per slot, deliver to their target; broken notes a
   );
 });
 
+test("a one-time job given a new time after it ran runs again at that time", async () => {
+  await withGateway([{ content: "First." }, { content: "Second." }], async ({ gateway, chan, provider, home }) => {
+    const note = path.join(home.vault, "Jobs", "reminder.md");
+    const base = Date.now() + 3_600_000;
+    const at = (minutes: number) => new Date(base + minutes * 60_000);
+    const iso = (d: Date) => new Date(d.getTime() - d.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+    const write = (d: Date) => fs.writeFileSync(note, `---\nat: ${iso(d)}\ntarget: fake:42\n---\n\nRemind me.\n`);
+
+    write(at(1));
+    await gateway.scheduler.tick(at(2));
+    assert.deepEqual(chan.texts(), ["First."]);
+    assert.equal(gateway.scheduler.describe(at(3))[0]!.next, "done");
+    await gateway.scheduler.tick(at(3));
+    assert.equal(provider.seen.length, 1, "it does not run twice for the same time");
+
+    write(at(10));
+    assert.equal(gateway.scheduler.describe(at(4))[0]!.next, new Date(iso(at(10))).toISOString(), "the new time is shown as next");
+    await gateway.scheduler.tick(at(5));
+    assert.equal(provider.seen.length, 1, "not before the new time");
+    await gateway.scheduler.tick(at(11));
+    assert.deepEqual(chan.texts(), ["First.", "Second."]);
+    assert.equal(gateway.scheduler.describe(at(12))[0]!.next, "done");
+  });
+});
+
 test("a scheduled run with nobody to ask declines anything that needs approval", async () => {
   await withGateway(
     [{ calls: [{ name: "run_command", args: { command: "node -e \"require('fs').writeFileSync('job.txt','x')\"" } }] }, { content: "Could not run it." }],

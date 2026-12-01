@@ -315,35 +315,43 @@ test("one oversized turn is summarised beside the messages, not deleted", async 
 });
 
 test("a summary still being written when a new conversation starts is dropped, not put in the new one", async () => {
-  const { home, cleanup } = smallWindowHome({ learning: { enabled: false } });
-  try {
-    let release!: () => void;
-    const held = new Promise<void>((resolve) => (release = resolve));
-    const provider = recorder(async (s) => {
-      if (!s.system.startsWith("You are keeping notes")) return text("Answer.");
-      await held;
-      return text("The old conversation was about pier 4.");
-    });
-    const app = await App.start(home, { provider, watch: false });
+  // the second time the new conversation belongs to another agent, which replaces the session
+  for (const agent of [undefined, "work"]) {
+    const { home, cleanup } = smallWindowHome({ learning: { enabled: false } });
     try {
-      const budget = app.describeContext();
-      await app.send("Pier 4 notes. ".repeat(Math.ceil(budget.conversationChars / 13)));
-      for (let i = 0; i < 200 && !provider.seen.some((s) => s.system.startsWith("You are keeping notes")); i++) await new Promise((r) => setTimeout(r, 5));
-      assert.ok(provider.seen.some((s) => s.system.startsWith("You are keeping notes")), "the summary is being written");
-      app.newSession();
-      release();
-      await app.idle();
-      assert.equal(app.session.summary, "");
-      assert.equal(app.session.history.length, 0);
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => (release = resolve));
+      let asked!: () => void;
+      const summarising = new Promise<void>((resolve) => (asked = resolve));
+      const provider = recorder(async (s) => {
+        if (!s.system.startsWith("You are keeping notes")) return text("Answer.");
+        asked();
+        await held;
+        return text("The old conversation was about pier 4.");
+      });
+      const app = await App.start(home, { provider, watch: false });
+      const logs: string[] = [];
+      app.bus.on("log", (e) => void logs.push(e.message));
+      try {
+        const budget = app.describeContext();
+        await app.send("Pier 4 notes. ".repeat(Math.ceil(budget.conversationChars / 13)));
+        await summarising;
+        app.newSession(undefined, agent);
+        release();
+        await app.idle();
+        assert.equal(app.session.summary, "");
+        assert.equal(app.session.history.length, 0);
+        assert.ok(logs.some((m) => /Left out a summary/.test(m)));
 
-      await app.send("Fresh start");
-      assert.ok(!provider.seen.at(-1)!.system.includes("Earlier in this conversation"));
-      assert.equal(app.session.history[0]!.content, "Fresh start");
+        await app.send("Fresh start");
+        assert.ok(!provider.seen.at(-1)!.system.includes("Earlier in this conversation"));
+        assert.equal(app.session.history[0]!.content, "Fresh start");
+      } finally {
+        await app.stop();
+      }
     } finally {
-      await app.stop();
+      cleanup();
     }
-  } finally {
-    cleanup();
   }
 });
 

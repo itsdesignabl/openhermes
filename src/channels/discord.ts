@@ -51,6 +51,8 @@ export class DiscordChannel implements Channel {
     this.acked = true;
     const ws = new WebSocket(this.cfg.gateway_url);
     this.ws = ws;
+    // Set when this connection hit an error reconnecting cannot fix, so the close handler does not retry.
+    let stopped = false;
     ws.addEventListener("message", (ev) => {
       let p: any;
       try {
@@ -58,45 +60,28 @@ export class DiscordChannel implements Channel {
       } catch {
         return;
       }
-      if (typeof p.s === "number") this.seq = p.s;
-      switch (p.op) {
-        case 10: // HELLO
+      // An error thrown in a listener would be uncaught and end the whole gateway process, so every
+      // error is handled here: a missing token stops the channel, anything else is treated as a
+      // broken connection and retried with the usual backoff.
+      try {
+        this.onPayload(ws, p);
+      } catch (err) {
+        if (err instanceof FatalChannelError) {
+          stopped = true;
           clearInterval(this.heartbeat);
-          this.heartbeat = setInterval(() => {
-            if (!this.acked) return ws.close(4000, "heartbeat not acknowledged");
-            this.acked = false;
-            ws.send(JSON.stringify({ op: 1, d: this.seq }));
-          }, p.d.heartbeat_interval);
-          ws.send(
-            JSON.stringify({
-              op: 2,
-              d: { token: this.token(), intents: INTENTS, properties: { os: process.platform, browser: "openhermes", device: "openhermes" } },
-            }),
-          );
-          break;
-        case 11:
-          this.acked = true;
-          break;
-        case 1:
-          ws.send(JSON.stringify({ op: 1, d: this.seq }));
-          break;
-        case 7: // RECONNECT
-        case 9: // INVALID SESSION
-          ws.close(4000, "server asked for a reconnect");
-          break;
-        case 0:
-          if (p.t === "READY") {
-            this.botId = p.d.user.id;
-            this.state = "connected";
-            this.backoff = 1000;
-            this.ctx.log("info", `Discord connected as ${p.d.user.username}`);
-          } else if (p.t === "MESSAGE_CREATE") this.handle(p.d);
-          break;
+          this.state = err.message;
+          this.ctx.log("error", `Discord stopped: ${err.message}`);
+          ws.close(1000);
+        } else {
+          this.ctx.log("warn", `Discord could not handle a gateway message: ${(err as Error).message}`);
+          ws.close(4000, "could not handle a gateway message");
+        }
       }
     });
     ws.addEventListener("close", (ev) => {
       clearInterval(this.heartbeat);
       if (this.abort.signal.aborted) return void (this.state = "stopped");
+      if (stopped) return;
       const fatal = FATAL_CLOSE[ev.code];
       if (fatal) {
         this.state = fatal;
@@ -109,6 +94,44 @@ export class DiscordChannel implements Channel {
       this.backoff = Math.min(this.backoff * 2, 30000);
     });
     ws.addEventListener("error", () => {});
+  }
+
+  private onPayload(ws: WebSocket, p: any): void {
+    if (typeof p.s === "number") this.seq = p.s;
+    switch (p.op) {
+      case 10: // HELLO
+        clearInterval(this.heartbeat);
+        this.heartbeat = setInterval(() => {
+          if (!this.acked) return ws.close(4000, "heartbeat not acknowledged");
+          this.acked = false;
+          ws.send(JSON.stringify({ op: 1, d: this.seq }));
+        }, p.d.heartbeat_interval);
+        ws.send(
+          JSON.stringify({
+            op: 2,
+            d: { token: this.token(), intents: INTENTS, properties: { os: process.platform, browser: "openhermes", device: "openhermes" } },
+          }),
+        );
+        break;
+      case 11:
+        this.acked = true;
+        break;
+      case 1:
+        ws.send(JSON.stringify({ op: 1, d: this.seq }));
+        break;
+      case 7: // RECONNECT
+      case 9: // INVALID SESSION
+        ws.close(4000, "server asked for a reconnect");
+        break;
+      case 0:
+        if (p.t === "READY") {
+          this.botId = p.d.user.id;
+          this.state = "connected";
+          this.backoff = 1000;
+          this.ctx.log("info", `Discord connected as ${p.d.user.username}`);
+        } else if (p.t === "MESSAGE_CREATE") this.handle(p.d);
+        break;
+    }
   }
 
   private handle(msg: any): void {

@@ -69,13 +69,20 @@ export class SlackChannel implements Channel {
         } catch {
           return;
         }
-        if (p.envelope_id) ws.send(JSON.stringify({ envelope_id: p.envelope_id })); // acknowledge, or Slack sends it again
-        if (p.type === "hello") {
-          this.state = "connected";
-          this.backoff = 1000;
-          this.ctx.log("info", "Slack connected");
-        } else if (p.type === "disconnect") ws.close(1000);
-        else if (p.type === "events_api") this.handle(p.payload?.event, p.payload?.event_id);
+        // An error thrown in a listener would be uncaught and end the whole gateway process, so a
+        // message that cannot be handled is treated as a broken connection and retried instead.
+        try {
+          if (p.envelope_id) ws.send(JSON.stringify({ envelope_id: p.envelope_id })); // acknowledge, or Slack sends it again
+          if (p.type === "hello") {
+            this.state = "connected";
+            this.backoff = 1000;
+            this.ctx.log("info", "Slack connected");
+          } else if (p.type === "disconnect") ws.close(1000);
+          else if (p.type === "events_api") this.handle(p.payload?.event, p.payload?.event_id);
+        } catch (err) {
+          this.ctx.log("warn", `Slack could not handle a message: ${(err as Error).message}`);
+          ws.close(4000, "could not handle a message");
+        }
       });
       ws.addEventListener("close", () => {
         if (this.abort.signal.aborted) return void (this.state = "stopped");

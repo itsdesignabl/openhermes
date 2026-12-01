@@ -7,8 +7,8 @@ import { test } from "node:test";
 import { App } from "../src/app.js";
 import { DockerBackend } from "../src/backend/docker.js";
 import { exec, stopRunningCommands } from "../src/backend/exec.js";
-import { hitTimeLimit } from "../src/backend/types.js";
-import { shellQuote } from "../src/backend/ssh.js";
+import { hitTimeLimit, MAX_OUTPUT } from "../src/backend/types.js";
+import { shellQuote, SshBackend } from "../src/backend/ssh.js";
 import { Gateway } from "../src/gateway/gateway.js";
 import { ConfigSchema } from "../src/kernel/config.js";
 import { effectiveTrust, scanText } from "../src/learning/scanner.js";
@@ -632,6 +632,33 @@ test("commands are stopped when the process exits without a clean stop, or is en
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  }
+});
+
+test("long output keeps its start and its end within the limit, and says what was left out", posixOnly, async () => {
+  const result = await exec("seq 1 100000; echo FINAL-LINE", [], { shell: true, timeoutS: 60 });
+  assert.equal(result.code, 0);
+  const marker = /\n\[… (\d+) characters left out …\]\n/.exec(result.output);
+  assert.ok(marker, "the output says that some of it was left out");
+  assert.ok(result.output.startsWith("1\n2\n3\n"), "the start is kept");
+  assert.ok(result.output.endsWith("\n99999\n100000\nFINAL-LINE"), "the end is kept");
+  assert.equal(result.output.length - marker[0].length, MAX_OUTPUT - 1, "cut exactly at the limit, less the trimmed last newline");
+  // what is kept plus what was left out is everything the command printed (its last newline is trimmed)
+  const printed = Array.from({ length: 100000 }, (_, i) => `${i + 1}\n`).join("") + "FINAL-LINE\n";
+  assert.equal(MAX_OUTPUT + Number(marker[1]), printed.length);
+  // output within the limit comes back whole, with no marker
+  const short = await exec("seq 1 1000", [], { shell: true, timeoutS: 60 });
+  assert.equal(short.output, Array.from({ length: 1000 }, (_, i) => i + 1).join("\n"));
+  // the ssh and docker backends run their program through exec too, so they keep the end the same way
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "oh-ssh-"));
+  try {
+    const fake = path.join(dir, "fake-ssh.sh");
+    fs.writeFileSync(fake, `#!/bin/sh\nfor last; do :; done\nexec sh -c "$last"\n`, { mode: 0o755 });
+    const ssh = new SshBackend(() => ConfigSchema.parse({ backend: { type: "ssh", ssh: { binary: fake, host: "build.example", workdir: dir } } }));
+    const remote = await ssh.run("seq 1 100000; echo FINAL-LINE", 60);
+    assert.equal(remote.output, result.output);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 

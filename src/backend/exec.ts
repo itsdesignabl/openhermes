@@ -82,13 +82,25 @@ export function exec(file: string, args: string[], options: SpawnOptions & { tim
       return resolve({ code: null, output: `Could not start ${file}: ${(err as Error).message}` });
     }
     let out = "";
+    // Past MAX_OUTPUT the end is kept as well, since it usually holds the error or the summary. out keeps the
+    // first three quarters of the limit and tail the last quarter; what falls between is counted and left out.
+    const headSize = Math.floor(MAX_OUTPUT * 0.75);
+    let tail = "";
+    let leftOut = 0;
     /** Why the program was stopped: the time limit, or OpenHermes shutting down. */
     let stopReason: string | null = null;
     // Set once the program has exited, so a time limit that lands while its last output is still arriving
     // does not relabel a finished command as stopped, or kill a child it left behind on purpose.
     let exited = false;
-    const add = (d: Buffer) => {
-      if (out.length < MAX_OUTPUT) out += d.toString();
+    const add = (d: Buffer | string) => {
+      const text = d.toString();
+      const room = Math.max(0, headSize - out.length);
+      out += text.slice(0, room);
+      tail += text.slice(room);
+      if (tail.length > MAX_OUTPUT - headSize) {
+        leftOut += tail.length - (MAX_OUTPUT - headSize);
+        tail = tail.slice(-(MAX_OUTPUT - headSize));
+      }
     };
     child.stdout!.on("data", add);
     child.stderr!.on("data", add);
@@ -124,6 +136,8 @@ export function exec(file: string, args: string[], options: SpawnOptions & { tim
       if (finished) return;
       finished = true;
       clearTimeout(timer);
+      // the model is told that output is missing, and how much
+      out += (leftOut ? `\n[… ${leftOut} characters left out …]\n` : "") + tail;
       child.stdout!.destroy();
       child.stderr!.destroy();
       resolve({ code: stopReason ? null : code, output: out.trim() + (stopReason ? `\n[stopped: ${stopReason}]` : "") });

@@ -870,7 +870,8 @@ test("long output is never cut through the middle of a character, and what was l
 
 test("a long tool result reaches the model with its start and its end, and says what was left out", async () => {
   await withApp(
-    [{ calls: [cmd("seq 1 2000; echo FINAL-LINE")] }, { content: "done" }],
+    // node prints the lines, so the command is the same in sh and in cmd.exe on Windows
+    [{ calls: [cmd(`node -e "for (let i = 1; i <= 2000; i++) console.log(i); console.log('FINAL-LINE')"`)] }, { content: "done" }],
     async ({ app, provider }) => {
       await app.send("go");
       const out = provider.lastToolOutputs()[0]!;

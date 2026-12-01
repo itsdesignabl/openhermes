@@ -49,7 +49,7 @@ function findSkillFolders(source: string): string[] {
  * Copies skills from anywhere on the computer into the vault. Every imported skill is checked by the
  * scanner and starts as "review" (readable, not runnable) or "blocked". Nothing from it is executed.
  */
-export function importSkills(home: Home, source: string): ImportResult[] {
+export function importSkills(home: Home, source: string, mask?: (text: string, sourceFile: string) => string): ImportResult[] {
   const src = path.resolve(source);
   if (!fs.existsSync(src) || !fs.statSync(src).isDirectory()) throw new Error(`${source} is not a folder.`);
   const folders = findSkillFolders(src);
@@ -73,6 +73,7 @@ export function importSkills(home: Home, source: string): ImportResult[] {
         return true;
       },
     });
+    if (mask) maskTextFiles(dest, folder, mask);
     const findings = scanSkillDir(dest);
     const trust: Trust = findings.some((f) => f.severity === "block") ? "blocked" : "review";
     setSkillProps(path.join(dest, "SKILL.md"), (data) => {
@@ -84,6 +85,28 @@ export function importSkills(home: Home, source: string): ImportResult[] {
     results.push({ name, trust, findings });
   }
   return results;
+}
+
+/**
+ * Passes each text file of a copied skill through `mask`, before the scan, so the scan and a later approval
+ * see the files as they are kept. A text file is one under 1 MB that reads as UTF-8 with no NUL bytes.
+ */
+function maskTextFiles(dest: string, source: string, mask: (text: string, sourceFile: string) => string): void {
+  for (const rel of fs.readdirSync(dest, { recursive: true }).map(String)) {
+    const file = path.join(dest, rel);
+    const st = fs.lstatSync(file);
+    if (!st.isFile() || st.size > 1024 * 1024) continue;
+    const bytes = fs.readFileSync(file);
+    if (bytes.includes(0)) continue;
+    let text: string;
+    try {
+      text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    } catch {
+      continue;
+    }
+    const masked = mask(text, path.join(source, rel));
+    if (masked !== text) writeAtomic(file, masked);
+  }
 }
 
 function requireSkill(home: Home, name: string): string {

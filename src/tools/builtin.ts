@@ -294,16 +294,102 @@ function measure(p: string): { bytes: number; files: number } {
   return { bytes, files };
 }
 
-/** A skill that has not been approved may be read, but nothing from its folder may be run. */
-function unapprovedSkillIn(ctx: ToolContext, command: string): string | null {
+/**
+ * A skill that has not been approved may be read, but nothing from its folder may be run.
+ *
+ * This is a check of the command's text, so it catches the plain ways of naming a skill's folder, not every
+ * way: a shell can build a path from variables, change folder first, or be handed a script that names it.
+ * Only the sandbox backend actually keeps a command away from those files.
+ */
+function unapprovedSkillIn(ctx: ToolContext, command: string): { name: string; pattern: string | null } | null {
   const dir = path.join(ctx.home.vault, "Skills");
   if (!fs.existsSync(dir)) return null;
-  const text = command.replace(/\\/g, "/").toLowerCase();
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (!entry.isDirectory() || !text.includes(`skills/${entry.name.toLowerCase()}`)) continue;
-    if (effectiveTrust(path.join(dir, entry.name, "SKILL.md")) !== "trusted") return entry.name;
+  const folders = fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name);
+  const trust = new Map<string, boolean>();
+  const unapproved = (name: string) => {
+    if (!trust.has(name)) trust.set(name, effectiveTrust(path.join(dir, name, "SKILL.md")) !== "trusted");
+    return trust.get(name)!;
+  };
+  for (const text of commandReadings(command)) {
+    for (const name of folders) if (text.includes(`skills/${name.toLowerCase()}`) && unapproved(name)) return { name, pattern: null };
+    // A pattern the shell expands ("Skill?/x", "Skills/*/run.js", "Skills/MAKE-R~1/run.js") names a folder the
+    // text never spells out. It is refused where it could stand for "skills/" followed by a skill waiting
+    // for approval.
+    for (const token of text.split(SEPARATORS)) {
+      const segments = token.split("/").map((seg) => ({ seg, glob: globRegex(seg) }));
+      const could = (i: number, name: string) => segments[i]!.seg === name || !!segments[i]!.glob?.test(name);
+      for (let i = 1; i < segments.length; i++) {
+        if (!segments[i - 1]!.glob && !segments[i]!.glob) continue;
+        if (!could(i - 1, "skills")) continue;
+        const name = folders.find((n) => could(i, n.toLowerCase()) && unapproved(n));
+        if (name) return { name, pattern: token };
+      }
+    }
   }
   return null;
+}
+
+/** What separates one path from the next in a command: spaces, and the characters of options, pipes and lists. */
+const SEPARATORS = /[\s=:;|&<>(),]+/;
+
+/** A path segment holding shell wildcards or a Windows short name ("MAKE-R~1"), as a pattern; null for a plain name. */
+function globRegex(segment: string): RegExp | null {
+  if (!/[*?[]|~\d/.test(segment)) return null;
+  let re = "";
+  for (let i = 0; i < segment.length; i++) {
+    const c = segment[i]!;
+    const set = c === "[" ? /^\[([!^]?)(\]?[^\]]*)\]/.exec(segment.slice(i)) : null;
+    if (c === "*") re += ".*";
+    else if (c === "?") re += ".";
+    else if (set) {
+      re += `[${set[1] ? "^" : ""}${set[2]!.replace(/[\\\]^]/g, "\\$&")}]`;
+      i += set[0].length - 1;
+    } else if (c === "~" && /\d/.test(segment[i + 1] ?? "")) {
+      re += ".*";
+      while (/\d/.test(segment[i + 1] ?? "")) i++;
+    } else re += c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+  return new RegExp(`^${re}$`);
+}
+
+/**
+ * The ways the command's text can be read as paths. A backslash is a folder separator on Windows but escapes
+ * the next character in a POSIX shell, so both readings are checked. In each, brace lists are expanded and
+ * paths are written the way the file system reads them: no quotes, no repeated slashes or "./" segments, and
+ * "x/../" resolved, so "Skills/./x", "Skills//x" and "Skills{/x,}" all read as "Skills/x".
+ */
+function commandReadings(command: string): string[] {
+  const text = command.replace(/["']/g, "").toLowerCase();
+  const out: string[] = [];
+  for (const reading of [text.replace(/\\/g, "/"), text.replace(/\\/g, "")]) {
+    // a range such as {1..3} could be any name, so it reads as a wildcard
+    for (const expanded of expandBraces(reading.replace(/\{[^{}]*\.\.[^{}]*\}/g, "*"))) out.push(normalisePaths(expanded));
+  }
+  return out;
+}
+
+/** "a{b,c}d" as "abd" and "acd", up to a limit. */
+function expandBraces(text: string, limit = 64): string[] {
+  const m = /\{([^{}]*,[^{}]*)\}/.exec(text);
+  if (!m) return [text];
+  const out: string[] = [];
+  for (const alt of m[1]!.split(",")) {
+    for (const t of expandBraces(text.slice(0, m.index) + alt + text.slice(m.index + m[0].length), limit)) {
+      if (out.length >= limit) return out;
+      out.push(t);
+    }
+  }
+  return out;
+}
+
+function normalisePaths(text: string): string {
+  const end = String.raw`(?=[\s/=:;|&<>(),]|$)`;
+  const dotdot = new RegExp(String.raw`(^|[\s/=:;|&<>(),])(?!\.\.${end})[^\s/=:;|&<>(),]+\/\.\.${end}\/?`, "g");
+  for (let before = ""; before !== text; ) {
+    before = text;
+    text = text.replace(/\/+/g, "/").replace(new RegExp(String.raw`\/\.${end}`, "g"), "").replace(dotdot, "$1");
+  }
+  return text;
 }
 
 const runCommand = defineTool({
@@ -313,7 +399,8 @@ const runCommand = defineTool({
   schema: z.object({ command: z.string().min(1), timeout_s: z.number().min(1).max(600).default(60) }),
   async run({ command, timeout_s }, ctx) {
     const blocked = unapprovedSkillIn(ctx, command);
-    if (blocked) throw new Error(`The skill '${blocked}' has not been approved by the user, so nothing from its folder may be run. Tell the user; they can approve it with: openhermes skills trust ${blocked}`);
+    if (blocked?.pattern) throw new Error(`The command uses a pattern near Skills/ ('${blocked.pattern}'), which is not allowed while the skill '${blocked.name}' is waiting for the user's approval. Name the files without wildcards, or tell the user; they can approve it with: openhermes skills trust ${blocked.name}`);
+    if (blocked) throw new Error(`The skill '${blocked.name}' has not been approved by the user, so nothing from its folder may be run. Tell the user; they can approve it with: openhermes skills trust ${blocked.name}`);
     const action: PolicyAction = ctx.policy.isAllowlisted(command) ? "command.allowlisted" : ctx.backend.sandboxed ? "command.sandboxed" : "command.other";
     const label = `run${ctx.backend.name === "local" ? "" : ` (${ctx.backend.name})`}: ${command}`;
     if (!ctx.backend.vaultWritable) {

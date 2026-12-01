@@ -181,7 +181,8 @@ export class Learner {
             if (!(err instanceof ProposalError) || err.message !== "memory is full" || (p.kind !== "memory.add" && p.kind !== "memory.replace")) throw err;
             // make room once, then try again
             const file = path.join(this.app.home.vault, "Memory", p.target === "memory" ? "MEMORY.md" : "USER.md");
-            const merged = await consolidateMemory(await this.app.getProvider(origin.agent), file, memoryLimit(this.app.config, p.target));
+            const room = (p.kind === "memory.add" ? p.text : p.new_text).length + 3;
+            const merged = await consolidateMemory(await this.app.getProvider(origin.agent), file, memoryLimit(this.app.config, p.target), room);
             if (!merged) throw err;
             this.app.recordWrite(file);
             changed = applyProposal(this.app.home, this.app.config, p, origin, "policy");

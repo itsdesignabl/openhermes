@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { App } from "../src/app.js";
 import { Gateway } from "../src/gateway/gateway.js";
-import { dropDuplicateLines, readUsage } from "../src/learning/curator.js";
+import { consolidateMemory, dropDuplicateLines, readUsage } from "../src/learning/curator.js";
 import { listInbox } from "../src/learning/inbox.js";
 import { hasExecutableSteps, looksLikeSecret, skillSlug } from "../src/learning/proposals.js";
 import { parseNote } from "../src/vault/frontmatter.js";
@@ -466,6 +467,62 @@ test("a merge keeps headings and paragraphs in place and merges each list on its
     assert.equal(read(home, "Memory/USER.md"), original);
     assert.match(report.actions.join("; "), /nearly full and could not be merged automatically/);
   }, { config: { memory: { user_max_chars: 250 } } });
+});
+
+test("a merge leaves nested lists and code blocks alone, stops once there is room, keeps what it merged, and keeps CRLF", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openhermes-merge-"));
+  const file = path.join(dir, "USER.md");
+  // a provider that answers from a list and records what it was sent; a thrown error stands for a failed request
+  const model = (replies: (string | Error)[]) => {
+    const sent: string[] = [];
+    return {
+      sent,
+      provider: {
+        chat: async (messages: any[]) => {
+          sent.push(messages[1].content);
+          const r = replies.shift();
+          if (r instanceof Error) throw r;
+          return { content: r ?? "", toolCalls: [] };
+        },
+      } as any,
+    };
+  };
+  const pad = (n: number) => Array.from({ length: n }, (_, i) => `- Fact ${i} about the harbour survey`);
+  try {
+    // nested sub-items and list lines in a code block are never sent; the plain list is
+    const nested = ["## Pets", "- Has a dog", "  - called Rex", "- Has a dog named Rex", "", "```md", "- not a fact", "- not a fact either", "```", "", "## Facts", ...pad(4), ""].join("\n");
+    fs.writeFileSync(file, nested);
+    let m = model([pad(2).join("\n")]);
+    assert.ok(await consolidateMemory(m.provider, file, nested.length));
+    assert.equal(m.sent.length, 1);
+    assert.ok(!m.sent[0]!.includes("Rex") && !m.sent[0]!.includes("not a fact"));
+    assert.equal(fs.readFileSync(file, "utf8"), nested.replace(pad(4).join("\n"), pad(2).join("\n")));
+
+    // three lists: once the first merge makes room, the others are not sent
+    const three = ["# A", ...pad(6), "# B", ...pad(6), "# C", ...pad(6), ""].join("\n");
+    fs.writeFileSync(file, three);
+    m = model([pad(2).join("\n")]);
+    assert.ok(await consolidateMemory(m.provider, file, Math.ceil(three.length / 0.8 * 0.9)));
+    assert.equal(m.sent.length, 1, "merging stops once the file is no longer nearly full");
+
+    // a failed request keeps the merges made before it
+    fs.writeFileSync(file, three);
+    m = model([pad(2).join("\n"), new Error("the model is not reachable")]);
+    const action = await consolidateMemory(m.provider, file, Math.floor(three.length * 0.9));
+    assert.match(action!, /could not be merged: the model is not reachable/);
+    assert.equal(fs.readFileSync(file, "utf8"), three.replace(pad(6).join("\n"), pad(2).join("\n")));
+    // and with nothing merged, the error is passed on as before
+    fs.writeFileSync(file, three);
+    await assert.rejects(consolidateMemory(model([new Error("down")]).provider, file, three.length), /down/);
+
+    // line endings are kept
+    const crlf = ["# Facts", ...pad(4), ""].join("\r\n");
+    fs.writeFileSync(file, crlf);
+    assert.ok(await consolidateMemory(model([pad(2).join("\n")]).provider, file, crlf.length));
+    assert.equal(fs.readFileSync(file, "utf8"), ["# Facts", ...pad(2), ""].join("\r\n"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("when memory is full a new fact triggers one merge and is then saved", async () => {

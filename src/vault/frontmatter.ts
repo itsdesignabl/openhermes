@@ -5,7 +5,8 @@ export interface Note<T = Record<string, unknown>> {
   body: string;
 }
 
-const FM = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/;
+// The block may be empty, and its closing "---" must be a line of its own (a "---more" line is content).
+const FM = /^---\r?\n(?:([\s\S]*?)\r?\n)?---[ \t]*(?:\r?\n|$)/;
 
 export function parseNote<T = Record<string, unknown>>(text: string): Note<T> {
   // Some Windows editors save a byte order mark first, and reading as utf8 keeps it. Without

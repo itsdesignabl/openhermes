@@ -62,6 +62,15 @@ test("frontmatter round-trips", () => {
   assert.deepEqual(parseNote("no frontmatter").data, {});
 });
 
+test("frontmatter may be empty, and ends only at a line holding just ---", () => {
+  assert.deepEqual(parseNote("---\n---\nbody"), { data: {}, body: "body" });
+  assert.deepEqual(parseNote("---\r\n---\r\nbody"), { data: {}, body: "body" });
+  assert.deepEqual(parseNote("---\nagent: x\n---"), { data: { agent: "x" }, body: "" });
+  assert.deepEqual(parseNote("---\nagent: x\n--- \nbody"), { data: { agent: "x" }, body: "body" });
+  const text = "---\na: 1\n---more text\n";
+  assert.deepEqual(parseNote(text), { data: {}, body: text }, "a line that only starts with --- does not close the block");
+});
+
 test("frontmatter after a byte order mark is read, and written back without it", () => {
   const note = parseNote("\uFEFF---\nagent: x\n---\nbody");
   assert.deepEqual(note.data, { agent: "x" });

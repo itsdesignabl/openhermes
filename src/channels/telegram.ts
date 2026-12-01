@@ -73,16 +73,15 @@ export class TelegramChannel implements Channel {
   private handle(msg: any): void {
     if (!msg?.text || !msg.from || msg.from.is_bot) return;
     const isGroup = msg.chat.type !== "private";
-    const tag = `@${this.me.username}`;
-    const mentioned = msg.text.toLowerCase().includes(tag.toLowerCase()) || msg.reply_to_message?.from?.id === this.me.id;
+    const { text, mentioned } = takeMentions(msg.text, this.me.username, msg.entities);
     this.ctx.onMessage({
       channel: this.name,
       peer: String(msg.chat.id),
       sender: String(msg.from.id),
       senderName: [msg.from.first_name, msg.from.last_name].filter(Boolean).join(" ") || msg.from.username || String(msg.from.id),
-      text: msg.text.replace(new RegExp(escapeRegExp(tag), "ig"), "").trim(),
+      text,
       isGroup,
-      mentioned,
+      mentioned: mentioned || msg.reply_to_message?.from?.id === this.me.id,
     });
   }
 
@@ -110,6 +109,24 @@ export class TelegramChannel implements Channel {
 }
 
 export class FatalChannelError extends Error {}
+
+/**
+ * Finds the mentions of the bot (@name) in a message and removes them from its text. Telegram marks
+ * each mention in the message's entities; without those, @name counts only as a whole word, so a
+ * message for @name_backup is not taken as one for @name.
+ */
+export function takeMentions(text: string, username: string, entities?: unknown): { text: string; mentioned: boolean } {
+  if (!username) return { text: text.trim(), mentioned: false };
+  const tag = `@${username}`.toLowerCase();
+  const ranges: [number, number][] = Array.isArray(entities)
+    ? entities
+        .filter((e) => e?.type === "mention" && text.slice(e.offset, e.offset + e.length).toLowerCase() === tag)
+        .map((e) => [e.offset, e.offset + e.length])
+    : [...text.matchAll(new RegExp(`(?<!\\w)${escapeRegExp(tag)}(?!\\w)`, "gi"))].map((m) => [m.index, m.index + m[0].length]);
+  let rest = text;
+  for (const [from, to] of ranges.sort((a, b) => b[0] - a[0])) rest = rest.slice(0, from) + rest.slice(to);
+  return { text: rest.trim(), mentioned: ranges.length > 0 };
+}
 
 function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

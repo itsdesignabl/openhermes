@@ -107,6 +107,36 @@ test("telegram: receives direct and group messages, confirms them, and sends rep
   assert.equal(channel.state, "stopped");
 });
 
+test("telegram: a mention of another bot whose name starts with ours is not a mention of ours", async () => {
+  const group = (id: number, text: string, entities?: unknown[]) => ({ update_id: id, message: { text, entities, chat: { id: -100, type: "group" }, from: { id: 43, username: "bob" } } });
+  const api = await fakeTelegram([
+    group(20, "@hermes_bot_backup please restart"),
+    group(21, "@hermes_bot_backup please restart", [{ type: "mention", offset: 0, length: 18 }]),
+    group(22, "ping @Hermes_Bot", [{ type: "mention", offset: 5, length: 11 }]),
+    group(23, "ping @hermes_bot"),
+    group(24, "write to me@hermes_bot.example"),
+  ]);
+  const { ctx, inbound, until } = context({ telegram: { enabled: true, api_base: api.url } }, { telegram_bot_token: "GOOD" });
+  const channel = new TelegramChannel(ctx);
+  try {
+    await channel.start();
+    await until(() => inbound.length === 5);
+    assert.deepEqual(
+      inbound.map((m) => [m.text, m.mentioned]),
+      [
+        ["@hermes_bot_backup please restart", false],
+        ["@hermes_bot_backup please restart", false],
+        ["ping", true],
+        ["ping", true],
+        ["write to me@hermes_bot.example", false],
+      ],
+    );
+  } finally {
+    await channel.stop();
+    await api.close();
+  }
+});
+
 test("telegram: a rejected or missing token stops the channel with a clear reason instead of retrying forever", async () => {
   const api = await fakeTelegram([]);
   try {

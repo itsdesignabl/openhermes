@@ -5,6 +5,7 @@ import { parseArgs } from "node:util";
 import { App } from "./app.js";
 import { loadConfig, loadPolicies } from "./kernel/config.js";
 import { locateHome } from "./kernel/home.js";
+import { alwaysWhat, canAlways as offersAlways } from "./kernel/policy.js";
 import { MemoryIndex } from "./memory/index.js";
 import { findModelFile, findServerBinary, installModel, installServer } from "./model/local.js";
 import { scaffold } from "./vault/layout.js";
@@ -126,8 +127,8 @@ export async function main(argv: string[]): Promise<number> {
               return false;
             }
             const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
-            const canAlways = action.startsWith("command.");
-            const reply = (await rl.question(`Allow ${action}: ${detail}? [y/N${canAlways ? "/a = always" : ""}] `)).trim();
+            const canAlways = offersAlways(action);
+            const reply = (await rl.question(`Allow ${action}: ${detail}? [y/N${canAlways ? `/a = always allow ${alwaysWhat(action)}` : ""}] `)).trim();
             rl.close();
             return canAlways && /^a/i.test(reply) ? "always" : /^y/i.test(reply);
           },

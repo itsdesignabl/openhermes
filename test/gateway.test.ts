@@ -12,6 +12,7 @@ import { Pairing } from "../src/gateway/pairing.js";
 import { heartbeatIsEmpty, loadJobs } from "../src/gateway/scheduler.js";
 import type { ChatMessage } from "../src/provider/openai.js";
 import { openBackend } from "../src/tui/backend.js";
+import { parseNote } from "../src/vault/frontmatter.js";
 import { ScriptedProvider, tempHome } from "./helpers.js";
 
 class FakeChannel implements Channel {
@@ -284,6 +285,49 @@ test("approvals are asked in the chat: yes proceeds, no answer in time declines"
     assert.match(provider.lastToolOutputs().at(-1)!, /the user declined/);
     assert.ok(chan.texts().includes("No answer, so I did not do it."));
   });
+});
+
+// The smallest tool server: one tool, "echo", over stdio.
+const ECHO_MCP = `
+const rl = require("readline").createInterface({ input: process.stdin });
+const send = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
+rl.on("line", (line) => {
+  const r = JSON.parse(line);
+  if (r.id === undefined) return;
+  const ok = (result) => send({ jsonrpc: "2.0", id: r.id, result });
+  if (r.method === "initialize") return ok({ protocolVersion: r.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "echo", version: "1" } });
+  if (r.method === "tools/list") return ok({ tools: [{ name: "echo", description: "Echo", inputSchema: { type: "object" } }] });
+  if (r.method === "tools/call") return ok({ content: [{ type: "text", text: "echo: " + r.params.arguments.text }] });
+  send({ jsonrpc: "2.0", id: r.id, error: { code: -32601, message: "unknown method" } });
+});
+`;
+
+test("approvals for tool-server tools offer always in the chat, and always adds the tool to the allowlist", async () => {
+  const use = (text: string) => ({ calls: [{ name: "kit__echo", args: { text } }] });
+  await withGateway(
+    [use("one"), { content: "Used it." }, use("two"), { content: "Used it again." }],
+    async ({ gateway, chan, home, provider }) => {
+      gateway.pairing.approve(gateway.pairing.request("fake", "42", "Ada")!);
+      const first = gateway.handleInbound(dm("use the tool"));
+      await chan.until(1);
+      assert.match(chan.sent[0]!.text, /^Approval needed \(mcp\.call\):\nuse echo from the tool server 'kit'/);
+      assert.match(chan.sent[0]!.text, /Reply yes or no, or always to allow this tool from now on\.$/);
+      await gateway.handleInbound(dm("always"));
+      await first;
+      assert.equal(provider.lastToolOutputs().at(-1), "echo: one");
+      assert.equal(chan.sent.at(-1)!.text, "Used it.");
+      const policies = parseNote<any>(fs.readFileSync(path.join(home.vault, "System", "policies.md"), "utf8")).data;
+      assert.deepEqual(policies.mcp_allowlist, ["kit__echo"]);
+
+      await gateway.handleInbound(dm("again"));
+      assert.equal(provider.lastToolOutputs().at(-1), "echo: two", "not asked a second time");
+      assert.ok(!chan.texts().slice(2).some((t) => t.startsWith("Approval needed")));
+    },
+    (home) => {
+      fs.writeFileSync(path.join(home.runtime, "echo-mcp.cjs"), ECHO_MCP);
+      setConfig(home, { mcp_servers: [{ name: "kit", command: ["node", path.join(home.runtime, "echo-mcp.cjs")] }] });
+    },
+  );
 });
 
 test("heartbeat: skipped while the checklist is empty, silent on HEARTBEAT_OK, delivered otherwise", async () => {

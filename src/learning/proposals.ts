@@ -44,11 +44,24 @@ const EXEC_LANGS = /^(sh|bash|zsh|shell|console|powershell|pwsh|ps1|cmd|bat|batc
 /** A skill "has executable steps" when it carries code blocks to run or tells the agent to run commands. */
 export function hasExecutableSteps(body: string): boolean {
   if (/\brun_command\b/.test(body)) return true;
-  let open = false;
-  for (const m of body.matchAll(/^(?:```|~~~)[ \t]*([\w+-]*)[ \t]*$/gm)) {
-    // fence lines alternate between opening and closing a block; only an opening one names a language
-    open = !open;
-    if (open && EXEC_LANGS.test(m[1] ?? "")) return true;
+  // Fences as CommonMark reads them: three or more backticks or tildes, and a block is closed only by a
+  // fence of the same character that is at least as long. Any indent is accepted, and so is a list marker
+  // or quote in front, because skills usually put their commands under numbered steps.
+  let open: { char: string; length: number } | null = null;
+  for (const line of body.split("\n")) {
+    const m = /^[ \t>]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*(`{3,}|~{3,})(.*)$/.exec(line);
+    if (!m) continue;
+    const marks = m[1]!;
+    const info = m[2]!.trim();
+    if (open) {
+      if (marks[0] === open.char && marks.length >= open.length && !info) open = null;
+      continue;
+    }
+    // A backtick fence cannot have a backtick in its info string; such a line is inline code, not a fence.
+    if (marks[0] === "`" && info.includes("`")) continue;
+    open = { char: marks[0]!, length: marks.length };
+    // The first word of the info string is the language; the rest are attributes such as a title.
+    if (EXEC_LANGS.test(info.split(/\s+/)[0] ?? "")) return true;
   }
   return false;
 }

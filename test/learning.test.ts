@@ -43,6 +43,27 @@ test("what counts as executable, as a secret, and as a skill name", () => {
   assert.ok(hasExecutableSteps("Then call run_command with the build script."));
   assert.ok(!hasExecutableSteps("1. Read the notes.\n2. Write a summary.\n\n```markdown\n# Title\n```\n"));
   assert.ok(!hasExecutableSteps("Write `inline code` and carry on."));
+  // fences as CommonMark reads them: indented, under list items, longer than three marks, with attributes
+  const runnable = [
+    "1. Build:\n   ```bash\n   make\n   ```\n",
+    "Steps:\n\n- Install:\n\n      ```sh\n      npm ci\n      ```\n",
+    "1. ```bash\n   make\n   ```\n",
+    "> ```python\n> print(1)\n> ```\n",
+    "````bash\nmake\n````\n",
+    "~~~~ bash\nmake\n~~~~\n",
+    "```bash title=\"build.sh\" {linenos}\nmake\n```\n",
+    "```text\n```\n\n```markdown\nnot this\n```\n\nThen:\n```node\nrun()\n```\n",
+    // a shorter or different fence inside a block does not close it, so the next fence still opens one
+    "````markdown\n```\n~~~\n````\n\n```bash\nmake\n```\n",
+  ];
+  for (const s of runnable) assert.ok(hasExecutableSteps(s), s);
+  const notRunnable = [
+    "  ```markdown\n  # Title\n  ```\n",
+    "````markdown\n```bash\nmake\n```\n````\n",
+    "~~~text\n```bash\n~~~\n",
+    "Use ```bash``` inline for emphasis.\n",
+  ];
+  for (const s of notRunnable) assert.ok(!hasExecutableSteps(s), s);
 
   for (const s of ["my password is hunter2", "API key: abc123", "token=xyz", "sk-abcdefghijklmnopqrstuv", "-----BEGIN RSA PRIVATE KEY-----"]) assert.ok(looksLikeSecret(s), s);
   for (const s of ["Prefers short passwords explained in talks", "Keeps the house key under the mat", "Uses token-based pricing"]) assert.ok(!looksLikeSecret(s), s);

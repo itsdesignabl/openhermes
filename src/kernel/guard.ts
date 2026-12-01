@@ -13,31 +13,47 @@ import type { Home } from "./home.js";
  * file it points to.
  */
 export function controlFiles(home: Home): string[] {
-  const out: string[] = [];
-  const list = (dir: string, keep: (name: string) => boolean) => {
-    if (!isDir(dir)) return;
-    for (const e of fs.readdirSync(dir, { withFileTypes: true })) if (!e.isDirectory() && keep(e.name)) out.push(path.join(dir, e.name));
+  return controlEntries(home).files;
+}
+
+/**
+ * The control files, and the folders they are found through, parents before what is in them.
+ * The vault, System, Inbox, Agents and an agent's folder are followed when the user made them
+ * links. Below System a link to a folder is an entry like a file, and real subfolders are walked.
+ * In Agents, anything that is not a regular file is an agent's folder, even a link to nothing:
+ * once its target appears, the program would read an agent.md through it.
+ */
+function controlEntries(home: Home): { dirs: string[]; files: string[] } {
+  const v = path.resolve(home.vault);
+  const dirs = [v];
+  const files: string[] = [];
+  if (!isDir(v)) return { dirs, files };
+  const system = path.join(v, "System");
+  const inbox = path.join(v, "Inbox");
+  const agents = path.join(v, "Agents");
+  dirs.push(system, inbox, agents);
+  const walk = (dir: string) => {
+    for (const e of fs.readdirSync(dir)) {
+      const p = path.join(dir, e);
+      if (form(p) === "dir") {
+        dirs.push(p);
+        walk(p);
+      } else files.push(p);
+    }
   };
-  list(path.join(home.vault, "System"), () => true);
-  list(path.join(home.vault, "Inbox"), (n) => n.toLowerCase().endsWith(".md"));
-  for (const dir of agentDirs(home)) {
-    const f = path.join(dir, "agent.md");
-    if (form(f)) out.push(f);
+  if (isDir(system)) walk(system);
+  if (isDir(inbox)) for (const e of fs.readdirSync(inbox)) if (e.toLowerCase().endsWith(".md") && form(path.join(inbox, e)) !== "dir") files.push(path.join(inbox, e));
+  if (isDir(agents)) {
+    for (const e of fs.readdirSync(agents)) {
+      const dir = path.join(agents, e);
+      const f = form(dir);
+      if (!f || f === "file" || f.startsWith("other:")) continue;
+      dirs.push(dir);
+      const md = path.join(dir, "agent.md");
+      if (isDir(dir) && form(md)) files.push(md);
+    }
   }
-  return out;
-}
-
-/** The agents' folders, including one that is a link to a folder. */
-function agentDirs(home: Home): string[] {
-  const agents = path.join(home.vault, "Agents");
-  if (!isDir(agents)) return [];
-  return fs.readdirSync(agents).map((n) => path.join(agents, n)).filter(isDir);
-}
-
-/** The folders that hold control files, as they are now. */
-function controlDirs(home: Home): string[] {
-  const v = home.vault;
-  return [path.join(v, "System"), path.join(v, "Inbox"), path.join(v, "Agents"), ...agentDirs(home)].map((d) => path.resolve(d));
+  return { dirs, files };
 }
 
 function isDir(p: string): boolean {
@@ -49,8 +65,8 @@ function isDir(p: string): boolean {
 }
 
 /**
- * What an entry is, looked at itself and never through a link: "file", "dir", the target of a
- * link (a Windows junction counts as one), or the identity of a file with more than one name.
+ * What an entry is, looked at itself and never through a link: "file", "dir", "link:" and its
+ * target (a Windows junction counts as a link), or the identity of a file with more than one name.
  * A hard link is a second name for the same file, so writing the other name changes this one.
  * null when nothing is there.
  */
@@ -65,7 +81,7 @@ function form(p: string): string | null {
     try {
       return `link:${fs.readlinkSync(p)}`;
     } catch {
-      return "link";
+      return "link:";
     }
   }
   if (st.isDirectory()) return "dir";
@@ -78,6 +94,20 @@ function removeEntry(p: string): void {
   const f = form(p);
   if (f === "dir") fs.rmSync(p, { recursive: true, force: true }); // does not follow links inside
   else if (f) fs.unlinkSync(p); // also removes a link to a folder, or a junction on Windows
+}
+
+/** Makes again a link the user had made. On Windows a link to a folder is made as a junction, which needs no privileges. */
+function relink(was: string, p: string, folder: boolean): void {
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.symlinkSync(was.slice("link:".length), p, folder && process.platform === "win32" ? "junction" : undefined);
+}
+
+function tryRead(file: string): Buffer | null {
+  try {
+    return fs.readFileSync(file);
+  } catch {
+    return null;
+  }
 }
 
 /** Whether a command's text refers to the agent's own settings, approvals, keys or program. */
@@ -138,18 +168,19 @@ export class SettingsGuard {
     this.baseline = new Map();
     this.forms = new Map();
     this.dirForms = new Map();
-    for (const f of controlFiles(this.home)) {
-      const file = path.resolve(f);
-      try {
-        this.baseline.set(file, fs.readFileSync(file));
-        this.forms.set(file, form(file)!);
-      } catch {
-        // unreadable right now: not part of the reference
-      }
-    }
-    for (const dir of controlDirs(this.home)) {
+    const { dirs, files } = controlEntries(this.home);
+    for (const dir of dirs) {
       const f = form(dir);
       if (f) this.dirForms.set(dir, f);
+    }
+    for (const file of files) {
+      const f = form(file);
+      if (!f) continue;
+      // An entry that cannot be read, such as a link to nothing, is still recorded: it was there
+      // before the command, so it is not removed afterwards as if the command had made it.
+      this.forms.set(file, f);
+      const content = tryRead(file);
+      if (content) this.baseline.set(file, content);
     }
   }
 
@@ -194,51 +225,83 @@ export class SettingsGuard {
     return current !== null && current.equals(noted);
   }
 
-  private read(file: string): Buffer | null {
-    try {
-      return fs.readFileSync(file);
-    } catch {
-      return null;
-    }
+  /**
+   * Replaces an entry that holds what this process wrote, but that the command has since linked
+   * (a symlink or a second name), with a regular file holding that write.
+   */
+  private unlinkOwnWrite(file: string, restored: string[]): void {
+    const noted = this.agentWrites.get(file)!;
+    removeEntry(file);
+    fs.writeFileSync(file, noted);
+    restored.push(file);
   }
 
-  /** Puts every control file back to the reference. Returns what had to be put back. */
+  /**
+   * Puts every control file and folder back to the reference. Returns what had to be put back.
+   * Nothing the command made is followed: a link it put in place is removed itself, and what it
+   * points to is never touched. A link the user had made before the command is made again as it was.
+   */
   private restore(): string[] {
     const restored: string[] = [];
-    // Folders first: a control folder replaced by a link (or anything else) is removed, without
-    // following it, and made again, so that nothing below it is read or written through the link.
+    // Folders first, parents before what is in them, so that nothing below is read or written
+    // through a link the command put in place. This includes the vault itself; when it was
+    // replaced by a link to a copy, only the control files are written back into the new folder,
+    // and the vault's other notes stay where the link pointed.
     for (const [dir, was] of this.dirForms) {
       const is = form(dir);
       if (is === was) continue;
-      if (is) {
-        removeEntry(dir);
-        restored.push(dir);
-      }
-      fs.mkdirSync(dir, { recursive: true });
+      if (is) removeEntry(dir);
+      if (was.startsWith("link:")) relink(was, dir, true);
+      else fs.mkdirSync(dir, { recursive: true });
+      if (is || was.startsWith("link:")) restored.push(dir);
     }
-    for (const dir of controlDirs(this.home)) {
+    // A new link among the control folders, such as an agent's folder pointing into the workspace
+    // (even to nothing yet), is removed. So is a new subfolder of System, with everything in it.
+    const system = path.join(path.resolve(this.home.vault), "System") + path.sep;
+    for (const dir of controlEntries(this.home).dirs) {
       const is = form(dir);
-      if (this.dirForms.has(dir) || !is || is === "dir") continue;
-      removeEntry(dir); // a new link to a folder, such as an agent's folder pointing into the workspace
+      if (!is || this.dirForms.has(dir) || (is === "dir" && !dir.startsWith(system))) continue;
+      removeEntry(dir);
       restored.push(dir);
     }
-    for (const [file, content] of this.baseline) {
+    for (const [file, was] of this.forms) {
       const is = form(file);
-      const was = this.forms.get(file);
-      const current = is && is !== "dir" ? this.read(file) : null;
-      if (is === was && current && current.equals(content)) continue;
-      // This process writes regular files; a link or the like in their place is never its own.
-      if ((is === was || is === "file" || is === null) && this.keptByAgent(file, current)) continue;
-      // Whatever is there and is not a regular file, a link with the same content included, is
-      // removed itself, and the saved copy goes back as a regular file. Nothing is written through a link.
-      if (is !== "file") removeEntry(file);
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(file, content);
+      const saved = this.baseline.get(file);
+      const current = is && is !== "dir" ? tryRead(file) : null;
+      // An entry that could not be read before (a link to nothing) is left alone while it is the same entry.
+      if (is === was && (saved ? current !== null && current.equals(saved) : true)) continue;
+      if (this.keptByAgent(file, current)) {
+        // This process writes regular files, or through a link the user had made.
+        if (is === null || is === "file" || is === was) continue;
+        this.unlinkOwnWrite(file, restored);
+        continue;
+      }
+      if (was.startsWith("link:")) {
+        // The user made this link before the command: it is made again as it was, and the saved
+        // content goes back through it, since that is where the user chose to keep the file.
+        if (is !== was) {
+          removeEntry(file);
+          relink(was, file, false);
+        }
+        const now = tryRead(file);
+        if (saved && !(now && now.equals(saved))) fs.writeFileSync(file, saved);
+      } else {
+        // Whatever is there and is not a regular file, a link with the same content included, is
+        // removed itself, and the saved copy goes back as a regular file.
+        if (is !== "file") removeEntry(file);
+        if (saved) {
+          fs.mkdirSync(path.dirname(file), { recursive: true });
+          fs.writeFileSync(file, saved);
+        }
+      }
       restored.push(file);
     }
-    for (const file of controlFiles(this.home).map((f) => path.resolve(f))) {
-      if (this.baseline.has(file)) continue;
-      if (form(file) === "file" && this.keptByAgent(file, this.read(file))) continue;
+    for (const file of controlEntries(this.home).files) {
+      if (this.forms.has(file)) continue;
+      if (this.keptByAgent(file, tryRead(file))) {
+        if (form(file) !== "file") this.unlinkOwnWrite(file, restored);
+        continue;
+      }
       removeEntry(file); // a control file that did not exist before, such as a ready-approved Inbox note or a link
       restored.push(file);
     }

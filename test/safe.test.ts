@@ -521,6 +521,135 @@ test("a control file given a second name (a hard link) in the workspace is put b
   }
 });
 
+test("a new link in Agents is removed even when it points to nothing yet", { skip: windows ? "creating a symlink needs privileges there" : false }, async () => {
+  const { home, cleanup } = tempHome();
+  try {
+    const guard = new SettingsGuard(home);
+    const evil = path.join(home.workspace, "evil");
+    const result = await guard.run(async () => fs.symlinkSync(evil, v(home, "Agents/evil")));
+    assert.deepEqual(result.restored, ["vault/Agents/evil"]);
+    assert.throws(() => fs.lstatSync(v(home, "Agents/evil")), /ENOENT/, "it cannot come alive once its target is made");
+  } finally {
+    cleanup();
+  }
+});
+
+test("the vault replaced by a link to a copy is made a real folder again, and the copy is left alone", async () => {
+  const { home, outside, cleanup } = tempHome();
+  try {
+    const policies = v(home, "System/policies.md");
+    const original = fs.readFileSync(policies, "utf8");
+    const copy = path.join(outside, "vault");
+    const guard = new SettingsGuard(home);
+    const result = await guard.run(async () => {
+      fs.cpSync(home.vault, copy, { recursive: true });
+      fs.rmSync(home.vault, { recursive: true });
+      fs.symlinkSync(copy, home.vault, "junction");
+    });
+    assert.ok(!isLink(home.vault) && fs.lstatSync(home.vault).isDirectory());
+    assert.ok(result.restored.includes("vault") && result.restored.includes("vault/System/policies.md"));
+    assert.ok(fs.lstatSync(policies).isFile());
+    assert.equal(fs.readFileSync(policies, "utf8"), original);
+    assert.equal(fs.readFileSync(path.join(copy, "System", "policies.md"), "utf8"), original, "the copy is not touched");
+  } finally {
+    cleanup();
+  }
+});
+
+test("links the user made before a command are made again as they were, not replaced", { skip: windows ? "creating a file symlink needs privileges there" : false }, async () => {
+  const { home, outside, cleanup } = tempHome();
+  try {
+    const policies = v(home, "System/policies.md");
+    const original = fs.readFileSync(policies, "utf8");
+    const target = path.join(outside, "policies.md");
+    fs.renameSync(policies, target);
+    fs.symlinkSync(target, policies);
+    const agentDir = v(home, "Agents/main");
+    const agentMd = fs.readFileSync(path.join(agentDir, "agent.md"), "utf8");
+    const agentTarget = path.join(outside, "main");
+    fs.renameSync(agentDir, agentTarget);
+    fs.symlinkSync(agentTarget, agentDir);
+    const guard = new SettingsGuard(home);
+
+    const removed = await guard.run(async () => {
+      fs.rmSync(policies);
+      fs.rmSync(agentDir);
+    });
+    assert.ok(removed.restored.includes("vault/System/policies.md") && removed.restored.includes("vault/Agents/main"));
+    assert.ok(isLink(policies) && fs.readlinkSync(policies) === target, "the user's link is made again");
+    assert.ok(isLink(agentDir) && fs.readlinkSync(agentDir) === agentTarget);
+    assert.equal(fs.readFileSync(path.join(agentDir, "agent.md"), "utf8"), agentMd);
+
+    const changed = await guard.run(async () => fs.writeFileSync(target, "tampered"));
+    assert.deepEqual(changed.restored, ["vault/System/policies.md"]);
+    assert.ok(isLink(policies), "still the user's link");
+    assert.equal(fs.readFileSync(target, "utf8"), original, "the saved content goes back through it");
+  } finally {
+    cleanup();
+  }
+});
+
+test("a link to nothing that was there before a command is not removed by it", { skip: windows ? "creating a file symlink needs privileges there" : false }, async () => {
+  const { home, outside, cleanup } = tempHome();
+  try {
+    const inbox = v(home, "Inbox/later.md");
+    const system = v(home, "System/later.md");
+    fs.symlinkSync(path.join(outside, "nothing.md"), inbox);
+    fs.symlinkSync(path.join(outside, "nothing.md"), system);
+    const guard = new SettingsGuard(home);
+    const result = await guard.run(async () => {});
+    assert.deepEqual(result.restored, []);
+    assert.ok(isLink(inbox) && isLink(system));
+  } finally {
+    cleanup();
+  }
+});
+
+test("this process's own write is kept as a file of its own when the command links it", async () => {
+  const { home, cleanup } = tempHome();
+  try {
+    const policies = v(home, "System/policies.md");
+    const allowed = fs.readFileSync(policies, "utf8").replace("mcp_allowlist: []", "mcp_allowlist:\n  - npm test");
+    const proposal = v(home, "Inbox/ab12 a proposal.md");
+    const guard = new SettingsGuard(home);
+    const result = await guard.run(async () => {
+      fs.writeFileSync(policies, allowed);
+      guard.note(policies);
+      fs.writeFileSync(proposal, "---\ntype: proposal\nstatus: pending\n---\n");
+      guard.note(proposal);
+      fs.linkSync(policies, path.join(home.workspace, "p.md"));
+      fs.linkSync(proposal, path.join(home.workspace, "q.md"));
+    });
+    assert.deepEqual(result.restored.sort(), ["vault/Inbox/ab12 a proposal.md", "vault/System/policies.md"]);
+    assert.equal(fs.readFileSync(policies, "utf8"), allowed, "the write is kept, not the copy from before");
+    assert.equal(fs.lstatSync(policies).nlink, 1);
+    assert.equal(fs.readFileSync(proposal, "utf8"), "---\ntype: proposal\nstatus: pending\n---\n");
+    assert.equal(fs.lstatSync(proposal).nlink, 1);
+  } finally {
+    cleanup();
+  }
+});
+
+test("files in subfolders of System are watched too", async () => {
+  const { home, cleanup } = tempHome();
+  try {
+    fs.mkdirSync(v(home, "System/sub"));
+    fs.writeFileSync(v(home, "System/sub/y.md"), "original");
+    const guard = new SettingsGuard(home);
+    const result = await guard.run(async () => {
+      fs.writeFileSync(v(home, "System/sub/y.md"), "changed");
+      fs.writeFileSync(v(home, "System/sub/x.md"), "new");
+      fs.mkdirSync(v(home, "System/new/deeper"), { recursive: true });
+      fs.writeFileSync(v(home, "System/new/deeper/z.md"), "new");
+    });
+    assert.equal(fs.readFileSync(v(home, "System/sub/y.md"), "utf8"), "original");
+    assert.ok(!fs.existsSync(v(home, "System/sub/x.md")) && !fs.existsSync(v(home, "System/new")));
+    assert.deepEqual(result.restored.sort(), ["vault/System/new", "vault/System/sub/x.md", "vault/System/sub/y.md"]);
+  } finally {
+    cleanup();
+  }
+});
+
 test("with live file watching: tampered rules never become active, and the user's own later edit still does", async () => {
   const { home, cleanup } = tempHome();
   try {

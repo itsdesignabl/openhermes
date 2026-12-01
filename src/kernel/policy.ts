@@ -15,6 +15,16 @@ export function alwaysWhat(action: string): string {
   return action.startsWith("mcp.") ? "this tool" : "this command";
 }
 
+/**
+ * Reads a typed answer to a [y/N/a] question. Only "a" or "always" on its own means always, because it
+ * changes the allowlist for good: a reply such as "allow" must not do that by accident.
+ */
+export function readApproval(reply: string, canAlways: boolean): Approval {
+  const r = reply.trim().toLowerCase();
+  if (canAlways && (r === "a" || r === "always")) return "always";
+  return /^y/.test(r);
+}
+
 export class PolicyDenied extends Error {
   constructor(action: string, reason: string) {
     super(`Not allowed (${action}): ${reason}`);

@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { Bus } from "../src/kernel/bus.js";
 import { loadConfig, loadPolicies, PoliciesSchema } from "../src/kernel/config.js";
 import { ContainmentError } from "../src/kernel/home.js";
-import { PolicyDenied, PolicyEngine } from "../src/kernel/policy.js";
+import { PolicyDenied, PolicyEngine, readApproval } from "../src/kernel/policy.js";
 import { MemoryIndex, chunkMarkdown } from "../src/memory/index.js";
 import { OpenAIProvider } from "../src/provider/openai.js";
 import { formatNote, parseNote } from "../src/vault/frontmatter.js";
@@ -106,6 +106,16 @@ test("policy: the approver is told whether an always answer would be remembered"
   await engine.ask("command.other", "protected");
   assert.deepEqual(offered, { plain: true, chained: false, tool: true, "no key": false, protected: false });
   assert.deepEqual(remembered, ["npm test", "kit__echo"]);
+});
+
+test("policy: a typed answer means always only when it is exactly a or always", () => {
+  assert.equal(readApproval(" A ", true), "always");
+  assert.equal(readApproval("Always\n", true), "always");
+  assert.equal(readApproval("allow", true), false, "not always, and not a yes either");
+  assert.equal(readApproval("always please", true), false);
+  assert.equal(readApproval("a", false), false, "not offered");
+  assert.equal(readApproval("yes", true), true);
+  assert.equal(readApproval("", true), false);
 });
 
 test("bus: handlers run in order and one failure does not stop the rest", async () => {

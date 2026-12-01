@@ -155,8 +155,28 @@ export function applyProposal(home: Home, config: Config, p: Proposal, origin: P
       if (p.new_text.trim()) next = current.replace(p.old_text, () => p.new_text.replace(/\s+/g, " ").trim());
       else {
         // removing: drop the whole list item when the text is all there is on its line
-        const line = current.split("\n").find((l) => l.includes(p.old_text))!;
-        next = line.replace(/^\s*[-*+]\s*/, "").trim() === p.old_text.trim() ? current.replace(line + "\n", "") : current.replace(p.old_text, "");
+        const line = current.split("\n").find((l) => l.includes(p.old_text));
+        if (line !== undefined) {
+          next = line.replace(/^\s*[-*+]\s*/, "").trim() === p.old_text.trim() ? current.replace(line + "\n", "") : current.replace(p.old_text, "");
+        } else {
+          // The text spans lines (for example two list items), so no single line holds it. It is removed where it is,
+          // and what is left of the first and last line it touches becomes one line.
+          const at = current.indexOf(p.old_text);
+          const start = at === 0 ? 0 : current.lastIndexOf("\n", at - 1) + 1;
+          // when the text ends with a line break, the line it ends on is the last one it touches
+          const end = p.old_text.endsWith("\n") ? at + p.old_text.length - 1 : current.indexOf("\n", at + p.old_text.length);
+          const before = current.slice(start, at);
+          const after = current.slice(at + p.old_text.length, end === -1 ? undefined : end);
+          // Text left on both sides belongs to two different entries; joining them would make up a new one.
+          if (!/^\s*([-*+]\s*)?$/.test(before) && after.trim()) {
+            throw new ProposalError("the text to forget starts and ends in the middle of entries; forget whole entries instead");
+          }
+          const left = (before + (after.trim() ? after.trimStart() : "")).trimEnd();
+          // the line goes when nothing but a list marker is left on it
+          next = /^\s*([-*+]\s*)?$/.test(left)
+            ? current.slice(0, start) + (end === -1 ? "" : current.slice(end + 1))
+            : current.slice(0, start) + left + (end === -1 ? "" : current.slice(end));
+        }
       }
       if (next.length > memoryLimit(config, p.target)) throw new ProposalError("memory is full");
       writeAtomic(file, next);

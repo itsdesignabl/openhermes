@@ -264,6 +264,43 @@ test("routing sends a chat to its bound agent, with that agent's persona, tools 
   );
 });
 
+/** An agent `work` limited to read_file, with its own persona; chats from peer 1 are routed to it. */
+function workAgent(home: App["home"]) {
+  setConfig(home, { routing: { bindings: [{ channel: "fake", peer: 1, agent: "work" }] } });
+  fs.mkdirSync(path.join(home.vault, "Agents", "work"));
+  fs.writeFileSync(path.join(home.vault, "Agents", "work", "SOUL.md"), "You are a terse work assistant.");
+  fs.writeFileSync(path.join(home.vault, "Agents", "work", "agent.md"), "---\ntools: [read_file]\n---\n");
+}
+
+test("a scheduled job runs as its own agent, with that agent's persona and tools only", async () => {
+  await withGateway(
+    [{ content: "job done" }],
+    async ({ gateway, app, provider }) => {
+      await gateway.runScheduled({ kind: "job", name: "daily", agent: "work", prompt: "run", target: "none" });
+      assert.match((provider.seen[0]!.messages[0] as any).content, /terse work assistant/);
+      assert.deepEqual(provider.seen[0]!.tools.map((t) => t.name), ["read_file"]);
+      assert.equal(app.conversation("work:job:daily").agentName, "work");
+    },
+    workAgent,
+  );
+});
+
+test("/new in a chat routed to another agent keeps that agent, even before the chat is loaded", async () => {
+  await withGateway(
+    [{ content: "work reply" }],
+    async ({ gateway, app, provider }) => {
+      gateway.pairing.approve(gateway.pairing.request("fake", "1", "x")!);
+      // nothing has loaded this chat's conversation yet, as after a restart
+      await gateway.handleInbound(dm("/new", "1"));
+      assert.equal(app.conversation("work:fake:1").agentName, "work");
+      await gateway.handleInbound(dm("hi", "1"));
+      assert.match((provider.seen[0]!.messages[0] as any).content, /terse work assistant/);
+      assert.deepEqual(provider.seen[0]!.tools.map((t) => t.name), ["read_file"]);
+    },
+    workAgent,
+  );
+});
+
 test("approvals are asked in the chat: yes proceeds, no answer in time declines", async () => {
   const cmd = (file: string) => ({ calls: [{ name: "run_command", args: { command: `node -e "require('fs').writeFileSync('${file}','x')"` } }] });
   await withGateway([cmd("yes.txt"), { content: "Ran it." }, cmd("late.txt"), { content: "Did not run." }], async ({ gateway, chan, home, provider }) => {

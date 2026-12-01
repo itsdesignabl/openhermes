@@ -7,17 +7,23 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const { writeZip, filesUnder } = await import(new URL("../dist/src/util/zip.js", import.meta.url).href).catch(() => {
-  console.error("Run `npm run build` first.");
-  process.exit(1);
-});
+const built = (file) =>
+  import(new URL(`../dist/src/${file}`, import.meta.url).href).catch(() => {
+    console.error("Run `npm run build` first.");
+    process.exit(1);
+  });
+const { writeZip, filesUnder } = await built("util/zip.js");
+const { PACKAGE_FILES } = await built("install.js");
 
 const out = path.join(root, "release");
 const stage = path.join(out, "stage");
 fs.rmSync(out, { recursive: true, force: true });
 fs.mkdirSync(stage, { recursive: true });
 
-for (const name of ["package.json", "package-lock.json", "LICENSE", "README.md", "uninstall.ps1"]) fs.copyFileSync(path.join(root, name), path.join(stage, name));
+for (const name of PACKAGE_FILES) {
+  fs.mkdirSync(path.dirname(path.join(stage, name)), { recursive: true });
+  fs.copyFileSync(path.join(root, name), path.join(stage, name));
+}
 fs.cpSync(path.join(root, "examples"), path.join(stage, "examples"), { recursive: true });
 fs.cpSync(path.join(root, "dist"), path.join(stage, "dist"), {
   recursive: true,

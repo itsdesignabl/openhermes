@@ -117,7 +117,16 @@ export type UpdateOptions = {
   log: (line: string) => void;
 };
 
-/** What only exists in a source tree. Not carried into a release package's folder. */
+/**
+ * The single files from the source tree that go into a release package (scripts/package.mjs), next to
+ * dist/, examples/ and the libraries. docs/PLUGINS.md is there because System/config.md points to it.
+ */
+export const PACKAGE_FILES = ["package.json", "package-lock.json", "LICENSE", "README.md", "uninstall.ps1", "docs/PLUGINS.md"];
+
+/**
+ * What only exists in a source tree. Not carried into a release package's folder from the old one;
+ * what the new package has of it (docs/PLUGINS.md) comes with the package.
+ */
 const SOURCE_ONLY = new Set([".git", ".github", ".gitignore", "src", "test", "docs", "scripts", "obsidian-plugin", "tsconfig.json", "release", "install.ps1"]);
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));

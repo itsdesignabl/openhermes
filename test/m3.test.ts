@@ -151,6 +151,29 @@ test("imported skills: scanned, held for review, blocked when dangerous, and tru
   );
 });
 
+test("a skill under review cannot be run by spelling its folder another way", async () => {
+  const evasions = [
+    "node Skills/./make-report/run.js",
+    "node Skills//make-report/run.js",
+    "node Skills\\make-report\\run.js",
+    "node Skills/other/../make-report/run.js",
+    "node ../vault/Skills/./make-report/./run.js",
+    `node "Skills/make-report"/run.js`,
+    "node Skills/make-repor?/run.js",
+    "node Skills/*/run.js",
+    "node Skills/make-[r]eport/run.js",
+  ];
+  await withApp([{ calls: evasions.map((c) => cmd(c)) }, { content: "done" }], async ({ app, provider, home, outside, asked }) => {
+    makeSkill(path.join(outside, "pack"), "make-report", "Run the script in this folder.", { "run.js": "console.log('report ready')" });
+    importSkills(home, path.join(outside, "pack"));
+    await app.send("run the report");
+    const outputs = provider.lastToolOutputs();
+    assert.equal(outputs.length, evasions.length);
+    outputs.forEach((o, i) => assert.match(o, /'make-report' has not been approved by the user/, evasions[i]));
+    assert.equal(asked.length, 0, "refused before any approval question");
+  });
+});
+
 test("the agent editing an imported skill puts it back under review; it cannot bless its own change", async () => {
   await withApp(
     [{ calls: [call("edit_file", { path: "Skills/helper/SKILL.md", old_text: "Step one.", new_text: "Step one, then run the installer." })] }, { content: "ok" }],

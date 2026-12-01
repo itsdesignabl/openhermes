@@ -259,16 +259,41 @@ function measure(p: string): { bytes: number; files: number } {
   return { bytes, files };
 }
 
-/** A skill that has not been approved may be read, but nothing from its folder may be run. */
+/**
+ * A skill that has not been approved may be read, but nothing from its folder may be run.
+ *
+ * This is a check of the command's text, so it catches the plain ways of naming a skill's folder, not every
+ * way: a shell can build a path from variables, change folder first, or be handed a script that names it.
+ * Only the sandbox backend actually keeps a command away from those files.
+ */
 function unapprovedSkillIn(ctx: ToolContext, command: string): string | null {
   const dir = path.join(ctx.home.vault, "Skills");
   if (!fs.existsSync(dir)) return null;
-  const text = command.replace(/\\/g, "/").toLowerCase();
+  const text = normaliseCommandPaths(command);
+  // "Skills/make-repor?/run.js" or "Skills/*/run.js" is expanded by the shell into a folder name the text
+  // never spells out, so a pattern there is refused while any skill is waiting for approval.
+  const pattern = /skills\/[^/\s]*[*?[{]/.test(text);
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (!entry.isDirectory() || !text.includes(`skills/${entry.name.toLowerCase()}`)) continue;
+    if (!entry.isDirectory() || !(pattern || text.includes(`skills/${entry.name.toLowerCase()}`))) continue;
     if (effectiveTrust(path.join(dir, entry.name, "SKILL.md")) !== "trusted") return entry.name;
   }
   return null;
+}
+
+/**
+ * The command's text with paths written the way the file system reads them: one kind of slash, no repeated
+ * slashes, no "./" segments, "x/../" resolved, and no quotes, so "Skills/./x" and "Skills//x" read as "Skills/x".
+ */
+function normaliseCommandPaths(command: string): string {
+  let text = command.replace(/\\/g, "/").replace(/["']/g, "").toLowerCase();
+  for (let before = ""; before !== text; ) {
+    before = text;
+    text = text
+      .replace(/\/+/g, "/")
+      .replace(/\/\.(?=\/|\s|$)/g, "")
+      .replace(/(^|[\s/])(?!\.\.(?:[/\s]|$))[^/\s]+\/\.\.(?=\/|\s|$)\/?/g, "$1");
+  }
+  return text;
 }
 
 const runCommand = defineTool({

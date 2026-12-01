@@ -4,7 +4,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { App } from "../src/app.js";
 import { Calibration, contextBudget, conversationSize, fitConversation, isContextOverflow, toolsWireChars } from "../src/agent/budget.js";
-import { historyToKeep, recentHistory } from "../src/agent/session.js";
+import { historyToKeep, recentHistory, Session } from "../src/agent/session.js";
 import { toolSpecs } from "../src/agent/loop.js";
 import { main } from "../src/main.js";
 import type { ChatMessage, ChatResult, Provider, ToolSpec } from "../src/provider/openai.js";
@@ -99,6 +99,25 @@ test("a newest turn that is over the kept slice is still the part a summary must
   assert.equal(keep.at(-1)!.content, "Read.");
   assert.equal(history.length - keep.length, 2, "only the earlier turn is eligible to be replaced");
   assert.deepEqual(historyToKeep(history, 100_000), history, "a conversation that fits is left untouched");
+});
+
+test("local conversations of two agents started in the same second keep apart", () => {
+  const { home, cleanup } = tempHome();
+  try {
+    const main = new Session(home, "main:local", "main");
+    const work = new Session(home, "work:local", "work");
+    assert.notEqual(main.id, work.id);
+    assert.notEqual(main.file, work.file);
+    assert.match(main.id, /^\d{4}-\d\d-\d\d-\d\d-\d\d-\d\d$/, "a single conversation keeps its plain time stamp");
+    main.append([user("for main")], false);
+    work.append([user("for work")], false);
+    assert.match(fs.readFileSync(main.file, "utf8"), /agent: main[\s\S]*for main/);
+    assert.ok(!fs.readFileSync(main.file, "utf8").includes("for work"));
+    assert.match(fs.readFileSync(work.file, "utf8"), /agent: work[\s\S]*for work/);
+    assert.equal(path.basename(work.file), `${work.id}.md`);
+  } finally {
+    cleanup();
+  }
 });
 
 test("overflow errors from different model servers are recognised", () => {

@@ -4,6 +4,12 @@ import type { Home } from "../kernel/home.js";
 import type { ChatMessage } from "../provider/openai.js";
 import { formatNote } from "../vault/frontmatter.js";
 
+/**
+ * Notes chosen by live sessions in this process. A note is written only with the first message,
+ * so two conversations started in the same second would otherwise both find the name free.
+ */
+const claimed = new Set<string>();
+
 function safe(key: string): string {
   return key.replace(/[^A-Za-z0-9_-]+/g, "_").slice(0, 80);
 }
@@ -32,6 +38,7 @@ export class Session {
         const state = JSON.parse(fs.readFileSync(this.stateFile, "utf8")) as { id: string; file: string; history: ChatMessage[]; reflected?: number; lastActive?: number; summary?: string };
         this.id = state.id;
         this.file = home.resolveInside(state.file, home.vault);
+        claimed.add(this.file);
         this.history = state.history;
         this.reflected = Math.min(state.reflected ?? 0, state.history.length);
         this.lastActive = state.lastActive ?? Date.now();
@@ -49,10 +56,15 @@ export class Session {
   reset(): void {
     const stamp = new Date().toISOString().replace(/[:T]/g, "-").slice(0, 19);
     const local = this.key.endsWith(":local");
-    this.id = local ? stamp : `${stamp}-${safe(this.key)}`;
-    let file = path.join(this.home.vault, "Sessions", `${this.id}.md`);
-    for (let i = 2; fs.existsSync(file); i++) file = path.join(this.home.vault, "Sessions", `${this.id}-${i}.md`);
-    this.file = file;
+    const base = local ? stamp : `${stamp}-${safe(this.key)}`;
+    const note = (id: string) => path.join(this.home.vault, "Sessions", `${id}.md`);
+    // The id follows the note's name, so two sessions never share one (events are told apart by it).
+    let id = base;
+    for (let i = 2; fs.existsSync(note(id)) || claimed.has(note(id)); i++) id = `${base}-${i}`;
+    if (this.file) claimed.delete(this.file);
+    this.id = id;
+    this.file = note(id);
+    claimed.add(this.file);
     this.history = [];
     this.reflected = 0;
     this.summary = "";

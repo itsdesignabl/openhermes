@@ -121,7 +121,11 @@ export async function runTurn(o: TurnOptions): Promise<TurnResult> {
       usage.promptTokens += estimateTokens(messages, lastStep ? [] : specs);
       usage.completionTokens += Math.ceil((result.content.length + JSON.stringify(result.toolCalls).length) / 4);
     }
-    produced.push({ role: "assistant", content: result.content, ...(result.toolCalls.length ? { tool_calls: result.toolCalls } : {}) });
+    // No tools were offered on the last step, but small models may ask for some anyway. They are not
+    // run, so they are not stored either: a call without its result makes OpenAI-style endpoints
+    // reject every later request in the conversation.
+    const calls = lastStep ? [] : result.toolCalls;
+    produced.push({ role: "assistant", content: result.content, ...(calls.length ? { tool_calls: calls } : {}) });
     if (result.content) await o.bus.emit("assistant.message", { sessionId: o.sessionId, text: result.content });
 
     if (result.toolCalls.length === 0 || lastStep) {

@@ -362,6 +362,30 @@ test("the step limit ends a runaway loop with a final answer", async () => {
   });
 });
 
+test("tool calls the model makes on the last step anyway are not stored without results", async () => {
+  const steps = [
+    { calls: [{ name: "list_files", args: { path: "." } }] },
+    { content: "I listed the files.", calls: [{ name: "list_files", args: { path: "." } }] },
+    { content: "Hello again." },
+  ];
+  await withApp(steps, async ({ app, provider, home }) => {
+    fs.writeFileSync(path.join(home.vault, "System", "config.md"), "---\nagent_loop:\n  max_steps: 1\n---\n");
+    app.reloadConfig();
+    const result = await app.send("loop");
+    assert.equal(result.text, "I listed the files.");
+    assert.equal(provider.seen.at(-1)!.tools.length, 0, "the last call offers no tools");
+    const last = app.session.history.at(-1)!;
+    assert.deepEqual(last, { role: "assistant", content: "I listed the files." }, "the text stays, the calls do not");
+
+    await app.send("hi");
+    // every call the next request carries is answered, as OpenAI-style endpoints require
+    const sent = provider.seen.at(-1)!.messages;
+    const asked = sent.flatMap((m) => (m.role === "assistant" ? (m.tool_calls ?? []).map((c) => c.id) : []));
+    const answered = sent.flatMap((m) => (m.role === "tool" ? [m.tool_call_id] : []));
+    assert.deepEqual(asked, answered);
+  });
+});
+
 test("a broken settings edit keeps the previous settings", async () => {
   await withApp([], async ({ app, home }) => {
     const events: any[] = [];

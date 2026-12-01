@@ -724,6 +724,28 @@ test("hooks: arguments can be rewritten but must stay valid; a broken guard bloc
   );
 });
 
+test("hooks: the answer is read from stdout, and what a hook writes to stderr goes to the log", async () => {
+  await withApp(
+    [{ calls: [cmd("node -e \"console.log('secret-123')\"")] }, { content: "done" }],
+    async ({ app, provider, logs }) => {
+      await app.send("go");
+      assert.equal(provider.lastToolOutputs()[0], "[redacted]", "tool.after replaced the output despite its stderr line");
+      assert.ok(logs.includes("info: hook 'node hooks/guard.js': checking the command"), "a guard that only logs does not block");
+      assert.ok(logs.includes("info: hook 'node hooks/redact.js': redacting a secret"));
+      assert.ok(!logs.some((l) => /failed/.test(l)), logs.join("\n"));
+    },
+    {
+      setup: (home) => {
+        const hooks = [
+          { event: "tool.before", match: "run_command", command: hookScript(home, "guard.js", `console.error("checking the command");`) },
+          { event: "tool.after", match: "run_command", command: hookScript(home, "redact.js", `console.log(JSON.stringify({ output: "[redacted]" })); console.error("redacting a secret");`) },
+        ];
+        fs.writeFileSync(path.join(home.vault, "System", "config.md"), `---\n${JSON.stringify({ learning: { enabled: false }, hooks })}\n---\n`);
+      },
+    },
+  );
+});
+
 const NODE_PLUGIN = `
 const rl = require("readline").createInterface({ input: process.stdin });
 const send = (m) => process.stdout.write(JSON.stringify(m) + "\\n");

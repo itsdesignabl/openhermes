@@ -61,9 +61,12 @@ export class HookRunner {
           timeoutS: h.timeout_s,
           input: JSON.stringify({ event, ...payload }),
           env: { ...process.env, OPENHERMES_HOME: this.home.root },
+          separate: true,
         });
+        // stdout carries the answer; stderr is for people, so it goes to the log instead of spoiling the JSON
+        for (const line of result.stderr?.split("\n") ?? []) if (line.trim()) this.log("info", `hook '${h.command.join(" ")}': ${line.trimEnd()}`);
         if (result.code !== 0) throw new Error(result.code === null ? result.output.split("\n").at(-1) || "it did not finish" : `it exited with code ${result.code}: ${result.output.slice(-300)}`);
-        const out = result.output.trim();
+        const out = (result.stdout ?? "").trim();
         if (!out) return;
         let parsed: unknown;
         try {

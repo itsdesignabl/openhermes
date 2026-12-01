@@ -1,3 +1,5 @@
+import { isContextOverflow } from "../agent/budget.js";
+
 export interface ToolCall {
   id: string;
   name: string;
@@ -69,11 +71,17 @@ export class OpenAIProvider implements Provider {
       });
     let res = await post(body);
     if ((res.status === 400 || res.status === 422) && this.usageOption) {
-      // an endpoint that rejects the usage option: stop sending it and try once more
+      // perhaps an endpoint that rejects the usage option: try once more without it
       const text = await res.text().catch(() => "");
-      this.usageOption = false;
+      // llama.cpp and others also answer 400 when the prompt is too long. Sending it again
+      // without the option would fail the same way, so the error goes to the caller, which
+      // knows how to make room.
+      if (isContextOverflow(text) && !/stream_options/i.test(text)) throw new Error(`Model endpoint returned ${res.status}: ${text.slice(0, 500)}`);
       const { stream_options, ...plain } = body as Record<string, unknown>;
       res = await post(plain);
+      // Only then is the option what was refused. After any other error token counts stay on,
+      // since without them context calibration stops learning and turn metrics become estimates.
+      if (res.ok || /stream_options/i.test(text)) this.usageOption = false;
       if (!res.ok) throw new Error(`Model endpoint returned ${res.status}: ${(await res.text().catch(() => text)).slice(0, 500)}`);
     }
     if (!res.ok || !res.body) {

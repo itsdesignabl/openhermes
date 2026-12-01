@@ -51,6 +51,47 @@ test("model client: reads token counts from the stream, and copes with an endpoi
   }
 });
 
+test("model client: a prompt that is too long is not sent twice, and token counts stay on", async () => {
+  const bodies: any[] = [];
+  let reply: "overflow" | "bad" | "ok" = "overflow";
+  const server = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (d) => (raw += d));
+    req.on("end", () => {
+      const body = JSON.parse(raw);
+      bodies.push(body);
+      if (reply !== "ok") {
+        res.writeHead(400, { "content-type": "application/json" });
+        const message = reply === "overflow" ? "the request exceeds the available context size, try increasing it" : "invalid message role";
+        return void res.end(JSON.stringify({ error: { code: 400, message } }));
+      }
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "hi" } }] })}\n\n`);
+      if (body.stream_options) res.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 120, completion_tokens: 7 } })}\n\n`);
+      res.end("data: [DONE]\n\n");
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const baseUrl = `http://127.0.0.1:${(server.address() as any).port}/v1`;
+  try {
+    const provider = new OpenAIProvider({ baseUrl, model: "m" });
+    await assert.rejects(provider.chat([{ role: "user", content: "x" }], []), /400: .*exceeds the available context size/);
+    assert.equal(bodies.length, 1, "the overflowing request is not sent again");
+
+    // an error that is neither: retried once without the option, which fails too, so the option stays
+    reply = "bad";
+    await assert.rejects(provider.chat([{ role: "user", content: "x" }], []), /400: .*invalid message role/);
+    assert.deepEqual(bodies.slice(1).map((x) => !!x.stream_options), [true, false]);
+
+    reply = "ok";
+    const after = await provider.chat([{ role: "user", content: "x" }], []);
+    assert.deepEqual(bodies.at(-1).stream_options, { include_usage: true });
+    assert.deepEqual(after.usage, { promptTokens: 120, completionTokens: 7 });
+  } finally {
+    await new Promise<void>((r) => (server.closeAllConnections(), server.close(() => r())));
+  }
+});
+
 test("each turn reports its cost: exact when the endpoint counts tokens, estimated otherwise", async () => {
   const { home, cleanup } = tempHome();
   fs.writeFileSync(path.join(home.vault, "System", "config.md"), `---\n${JSON.stringify({ learning: { enabled: false } })}\n---\n`);

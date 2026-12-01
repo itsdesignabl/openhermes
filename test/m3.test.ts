@@ -151,6 +151,30 @@ test("imported skills: scanned, held for review, blocked when dangerous, and tru
   );
 });
 
+test("a skill whose properties cannot be read is listed with the problem instead of failing every turn", async () => {
+  await withApp([], async ({ app, provider, home, logs }) => {
+    await app.send("hi");
+    let system = (provider.seen.at(-1)!.messages[0] as any).content as string;
+    assert.match(system, /- good: Does good \(Skills\/good\/SKILL\.md\)/, "the other skills are still listed");
+    assert.match(system, /- bad: \[its properties at the top of the file cannot be read \(Nested mappings[^\n]*\); fix them before using this skill\] \(Skills\/bad\/SKILL\.md\)/);
+    await app.send("hi again");
+    const warnings = logs.filter((l) => l.startsWith("warn: Skills/bad/SKILL.md: its properties cannot be read"));
+    assert.equal(warnings.length, 1, "warned once, not on every turn");
+
+    // once the file is repaired, the skill is listed as usual
+    fs.writeFileSync(v(home, "Skills/bad/SKILL.md"), "---\nname: bad\ndescription: \"Use: this: thing\"\n---\n\nSteps.\n");
+    await app.send("and again");
+    system = (provider.seen.at(-1)!.messages[0] as any).content as string;
+    assert.match(system, /- bad: Use: this: thing \(Skills\/bad\/SKILL\.md\)/);
+  }, {
+    setup: (home) => {
+      makeSkill(v(home, "Skills"), "good", "Steps.");
+      fs.mkdirSync(v(home, "Skills/bad"), { recursive: true });
+      fs.writeFileSync(v(home, "Skills/bad/SKILL.md"), "---\nname: bad\ndescription: Use: this: thing\n---\n\nSteps.\n");
+    },
+  });
+});
+
 test("the agent editing an imported skill puts it back under review; it cannot bless its own change", async () => {
   await withApp(
     [{ calls: [call("edit_file", { path: "Skills/helper/SKILL.md", old_text: "Step one.", new_text: "Step one, then run the installer." })] }, { content: "ok" }],

@@ -524,8 +524,17 @@ export class App {
     return usesBundled && !this.opts.provider ? this.config.local_model.context_tokens : this.config.provider.context_tokens;
   }
 
+  private readonly warned = new Set<string>();
+
+  /** The system prompt is rebuilt every turn; a problem in the vault is logged once, not on every turn. */
+  private warnOnce(message: string): void {
+    if (this.warned.has(message)) return;
+    this.warned.add(message);
+    void this.bus.emit("log", { level: "warn", message });
+  }
+
   private systemFor(session: Session | undefined, agent: string): string {
-    const base = buildSystemPrompt(this.home, agent, this.backend.describe());
+    const base = buildSystemPrompt(this.home, agent, this.backend.describe(), (message) => this.warnOnce(message));
     return session?.summary ? `${base}\n\n## Earlier in this conversation\n\n${session.summary}` : base;
   }
 

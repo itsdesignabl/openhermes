@@ -140,7 +140,7 @@ openhermes ask "what do you remember about my projects?"
 
 | `gateway start`, `stop`, `status` | Run the always-on gateway in the background |
 | `gateway run` | Run it in the current window, with its log on screen |
-| `import openclaw`, `import hermes`, `import vault <folder>` | Bring in another agent's setup, or a folder of notes |
+| `import openclaw`, `import hermes`, `import vault <folder>` | Bring in another agent's setup, or a folder of notes; `--dry-run` shows what would happen |
 | `obsidian install` | Put the chat pane plugin into the vault |
 | `inbox`, `inbox approve <id>`, `inbox reject <id>` | See and decide what the agent wants to keep |
 | `skills` | List skills with their origin, trust level and use count |

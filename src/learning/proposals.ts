@@ -44,11 +44,32 @@ const EXEC_LANGS = /^(sh|bash|zsh|shell|console|powershell|pwsh|ps1|cmd|bat|batc
 /** A skill "has executable steps" when it carries code blocks to run or tells the agent to run commands. */
 export function hasExecutableSteps(body: string): boolean {
   if (/\brun_command\b/.test(body)) return true;
-  let open = false;
-  for (const m of body.matchAll(/^(?:```|~~~)[ \t]*([\w+-]*)[ \t]*$/gm)) {
-    // fence lines alternate between opening and closing a block; only an opening one names a language
-    open = !open;
-    if (open && EXEC_LANGS.test(m[1] ?? "")) return true;
+  // This decides whether a skill can be saved without asking, so it errs towards "yes": a false positive
+  // costs one approval, a false negative skips it. It does not follow CommonMark's nesting, which an
+  // author can steer with indents, containers or HTML comments. Any line that looks like a fence opener,
+  // with any indent and any mix of quote and list markers in front, counts if it names a runnable language.
+  // The one structural rule is that a bare fence line directly after a non-runnable opener of the same
+  // character and quote depth closes that block; any other bare fence opens a block with no language,
+  // which may be run.
+  let pending: { prefix: string; char: string; length: number } | null = null;
+  for (const line of body.split("\n")) {
+    const m = /^([ \t]*(?:(?:>|[-*+]|\d{1,9}[.)])[ \t]*)*)(`{3,}|~{3,})(.*)$/.exec(line);
+    if (!m) continue;
+    // Only the quote markers are compared: "1. ```text" is closed by "   ```", and "> ```text" by "> ```".
+    const prefix = m[1]!.replace(/[-*+]|\d{1,9}[.)]/g, (x) => " ".repeat(x.length)).replace(/[ \t]+$/, "");
+    const marks = m[2]!;
+    const info = m[3]!.trim();
+    // The language is the start of the info string: "bash", "{.bash}", "bash:install.sh", "js{2}", "sh,ignore".
+    const lang = /^[\w+-]*/.exec(info.replace(/^\{?\.?/, ""))![0];
+    const after = info.replace(/^\{?\.?/, "").slice(lang.length);
+    // "```bash``` inline" is inline code: a backtick fence cannot have a backtick after its language.
+    if (marks[0] === "`" && after.includes("`")) continue;
+    if (!info && pending && pending.prefix === prefix && pending.char === marks[0] && marks.length >= pending.length) {
+      pending = null;
+      continue;
+    }
+    if (EXEC_LANGS.test(lang)) return true;
+    pending = { prefix, char: marks[0]!, length: marks.length };
   }
   return false;
 }
@@ -58,7 +79,7 @@ export function looksLikeSecret(text: string): boolean {
   return (
     /\b(pass(word|phrase)?|api[ _-]?key|secret|token|pin)\b\s*(is|=|:)\s*\S+/i.test(text) ||
     /\b(sk|pk|ghp|gho|xox[abp])[-_][A-Za-z0-9_-]{16,}/.test(text) ||
-    /-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(text)
+    /-----BEGIN [A-Z ]*PRIVATE KEY( BLOCK)?-----/.test(text)
   );
 }
 
@@ -219,10 +240,35 @@ function normalized(s: string): string {
 }
 
 /**
- * Called when the agent writes a SKILL.md itself during a conversation: records where it came from.
- * A skill the user wrote by hand keeps `source: user`.
+ * SKILL.md files the agent created but could not stamp, because their properties could not be read at the time.
+ * Kept outside the vault so a later edit still counts such a skill as the agent's own and not as one the user wrote.
  */
-export function stampSkill(file: string, origin: ProposalOrigin): void {
+function unstampedFile(home: Home): string {
+  return path.join(home.data, "learning", "unstamped-skills.json");
+}
+
+/** Whether `rel` (a vault-relative SKILL.md path) is a skill the agent created but could not stamp; `mark` adds or removes it. */
+export function unstampedSkill(home: Home, rel: string, mark?: boolean): boolean {
+  const key = rel.toLowerCase();
+  let list: string[] = [];
+  try {
+    list = JSON.parse(fs.readFileSync(unstampedFile(home), "utf8")) as string[];
+  } catch {
+    // no record yet
+  }
+  const has = list.includes(key);
+  if (mark === undefined || mark === has) return has;
+  list = mark ? [...list, key] : list.filter((k) => k !== key);
+  fs.mkdirSync(path.dirname(unstampedFile(home)), { recursive: true });
+  fs.writeFileSync(unstampedFile(home), JSON.stringify(list, null, 2));
+  return has;
+}
+
+/**
+ * Called when the agent writes a SKILL.md itself during a conversation: records where it came from.
+ * `created` is true when that write made the file. A skill the user wrote by hand keeps, or gets, `source: user`.
+ */
+export function stampSkill(file: string, origin: ProposalOrigin, created: boolean): void {
   const text = fs.readFileSync(file, "utf8");
   const note = parseNote<Record<string, any>>(text);
   const now = new Date().toISOString();
@@ -231,9 +277,13 @@ export function stampSkill(file: string, origin: ProposalOrigin): void {
   if (prev?.source === "import") return;
   const hash = bodyHash(note.body);
   if (prev?.hash === hash) return;
+  // A file that was there before the agent's write but has no provenance was written by hand, usually in Obsidian.
+  // It is recorded as the user's, as skill.patch does, so the cleanup never archives it as the agent's own.
   const provenance = prev
     ? { ...prev, updated: now, updated_by: origin.agent, hash }
-    : { source: "self", agent: origin.agent, session: origin.session, approved_by: "policy", created: now, updated: now, hash };
+    : created
+      ? { source: "self", agent: origin.agent, session: origin.session, approved_by: "policy", created: now, updated: now, hash }
+      : { source: "user", updated: now, updated_by: origin.agent, hash };
   const data = { name: path.basename(path.dirname(file)), description: "", trust: "trusted", ...note.data, provenance };
   fs.writeFileSync(file, formatNote(data, note.body));
 }

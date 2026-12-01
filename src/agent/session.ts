@@ -22,6 +22,11 @@ export class Session {
   /** What was said before the turns still held in `history`, in the model's own words. */
   summary = "";
   lastActive = Date.now();
+  /**
+   * Counts the times this key was started afresh. Work that waits on the model compares it to
+   * notice a new conversation, since two ids made in the same second are the same.
+   */
+  resets = 0;
   private persisted = false;
   private stateFile: string;
 
@@ -56,6 +61,7 @@ export class Session {
     this.history = [];
     this.reflected = 0;
     this.summary = "";
+    this.resets++;
     fs.rmSync(this.stateFile, { force: true });
   }
 

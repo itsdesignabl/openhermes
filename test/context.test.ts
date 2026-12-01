@@ -314,6 +314,39 @@ test("one oversized turn is summarised beside the messages, not deleted", async 
   }
 });
 
+test("a summary still being written when a new conversation starts is dropped, not put in the new one", async () => {
+  const { home, cleanup } = smallWindowHome({ learning: { enabled: false } });
+  try {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const provider = recorder(async (s) => {
+      if (!s.system.startsWith("You are keeping notes")) return text("Answer.");
+      await held;
+      return text("The old conversation was about pier 4.");
+    });
+    const app = await App.start(home, { provider, watch: false });
+    try {
+      const budget = app.describeContext();
+      await app.send("Pier 4 notes. ".repeat(Math.ceil(budget.conversationChars / 13)));
+      for (let i = 0; i < 200 && !provider.seen.some((s) => s.system.startsWith("You are keeping notes")); i++) await new Promise((r) => setTimeout(r, 5));
+      assert.ok(provider.seen.some((s) => s.system.startsWith("You are keeping notes")), "the summary is being written");
+      app.newSession();
+      release();
+      await app.idle();
+      assert.equal(app.session.summary, "");
+      assert.equal(app.session.history.length, 0);
+
+      await app.send("Fresh start");
+      assert.ok(!provider.seen.at(-1)!.system.includes("Earlier in this conversation"));
+      assert.equal(app.session.history[0]!.content, "Fresh start");
+    } finally {
+      await app.stop();
+    }
+  } finally {
+    cleanup();
+  }
+});
+
 test("when summarising is off or yields nothing, older turns are simply left out and requests still fit", async () => {
   for (const config of [{ session: { summarize: false } }, {}]) {
     const { home, cleanup } = smallWindowHome(config);

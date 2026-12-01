@@ -1,4 +1,5 @@
 import { spawn, spawnSync, type ChildProcess, type SpawnOptions } from "node:child_process";
+import os from "node:os";
 import { MAX_OUTPUT, type RunResult } from "./types.js";
 
 /**
@@ -20,6 +21,41 @@ function stopTree(child: ChildProcess): void {
       child.kill("SIGKILL");
     } catch {
       // already gone
+    }
+  }
+}
+
+/** How to stop each program exec() started that has not exited yet. */
+const running = new Set<() => void>();
+let exitHooked = false;
+
+/**
+ * Stops every program exec() started that is still running, with anything those programs started.
+ * Each one returns as stopped. OpenHermes calls this when it shuts down, and again as the process
+ * exits, so a command does not outlive the agent that started it. Synchronous, so it works in an
+ * 'exit' handler. A child that a program left running on purpose, after the program itself ended, is not touched.
+ * Returns how many programs were stopped.
+ */
+export function stopRunningCommands(): number {
+  const stops = [...running];
+  for (const stop of stops) stop();
+  return stops.length;
+}
+
+/**
+ * Makes these signals stop the running commands and then end the process, as they would have by default.
+ * A signal that something else already handles (the gateway's own clean stop) is left to that handler.
+ */
+export function stopCommandsOnSignals(signals: NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"]): void {
+  for (const signal of signals) {
+    try {
+      process.on(signal, () => {
+        if (process.listenerCount(signal) > 1) return;
+        stopRunningCommands();
+        process.exit(128 + (os.constants.signals[signal] ?? 0));
+      });
+    } catch {
+      // not a signal this system knows
     }
   }
 }
@@ -46,7 +82,8 @@ export function exec(file: string, args: string[], options: SpawnOptions & { tim
       return resolve({ code: null, output: `Could not start ${file}: ${(err as Error).message}` });
     }
     let out = "";
-    let stopped = false;
+    /** Why the program was stopped: the time limit, or OpenHermes shutting down. */
+    let stopReason: string | null = null;
     // Set once the program has exited, so a time limit that lands while its last output is still arriving
     // does not relabel a finished command as stopped, or kill a child it left behind on purpose.
     let exited = false;
@@ -60,11 +97,23 @@ export function exec(file: string, args: string[], options: SpawnOptions & { tim
     const timer = timeoutS
       ? setTimeout(() => {
           if (exited) return;
-          stopped = true;
+          stopReason = `exceeded ${timeoutS}s`;
           stopTree(child);
         }, timeoutS * 1000)
       : undefined;
+    const stopForShutdown = () => {
+      if (exited) return;
+      stopReason ??= "OpenHermes is shutting down";
+      stopTree(child);
+    };
+    running.add(stopForShutdown);
+    if (!exitHooked) {
+      exitHooked = true;
+      // a crash or process.exit() skips the clean stop: the commands are stopped on the way out instead
+      process.once("exit", stopRunningCommands);
+    }
     child.on("error", (err) => {
+      running.delete(stopForShutdown);
       clearTimeout(timer);
       resolve({ code: null, output: `Could not start ${file}: ${err.message}` });
     });
@@ -77,12 +126,13 @@ export function exec(file: string, args: string[], options: SpawnOptions & { tim
       clearTimeout(timer);
       child.stdout!.destroy();
       child.stderr!.destroy();
-      resolve({ code: stopped ? null : code, output: out.trim() + (stopped ? `\n[stopped: exceeded ${timeoutS}s]` : "") });
+      resolve({ code: stopReason ? null : code, output: out.trim() + (stopReason ? `\n[stopped: ${stopReason}]` : "") });
     };
     child.on("close", (code) => finish(code));
     // give output that is already in the pipe a moment to arrive
     child.on("exit", (code) => {
       exited = true;
+      running.delete(stopForShutdown);
       setTimeout(() => finish(code), 200);
     });
   });

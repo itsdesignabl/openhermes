@@ -7,6 +7,11 @@ process.emitWarning = ((warning: any, ...rest: any[]) => {
   return (emitWarning as any)(warning, ...rest);
 }) as typeof process.emitWarning;
 
+// A signal that ends OpenHermes stops the commands it is running first: they run in their own
+// process group, so the terminal's Ctrl+C or a service manager's stop would not reach them otherwise.
+const { stopCommandsOnSignals } = await import("./backend/exec.js");
+stopCommandsOnSignals();
+
 const { main } = await import("./main.js");
 main(process.argv.slice(2)).then(
   (code) => {

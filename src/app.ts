@@ -7,7 +7,7 @@ import { historyToKeep, recentHistory, Session } from "./agent/session.js";
 import { Bus } from "./kernel/bus.js";
 import { Gate, gated } from "./kernel/gate.js";
 import { SettingsGuard } from "./kernel/guard.js";
-import { exec } from "./backend/exec.js";
+import { exec, stopRunningCommands } from "./backend/exec.js";
 import {
   AgentSettingsSchema, configPath, loadAgentSettings, loadConfig, loadPolicies, policiesPath, readSecret,
   type AgentSettings, type Config, type Policies,
@@ -582,6 +582,10 @@ export class App {
 
   async stop(): Promise<void> {
     this.watcher?.stop();
+    // A running command would hold up the wait below for as long as its time limit, and outlive the agent.
+    // Stopping it lets its turn finish now.
+    const stopped = stopRunningCommands();
+    if (stopped) void this.bus.emit("log", { level: "info", message: `Stopped ${stopped} running command${stopped === 1 ? "" : "s"}: OpenHermes is shutting down.` });
     await this.idle();
     await this.activeBackend?.stop().catch(() => {});
     await Promise.all(this.registry.externals.map((p) => p.stop().catch(() => {})));

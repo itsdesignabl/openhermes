@@ -367,63 +367,123 @@ test("idle resolves only when every conversation and all background work has fin
   }
 });
 
-test("two first messages share one start of the local model server, and stop reaches it", { skip: process.platform === "win32" }, async () => {
-  const { home, cleanup } = tempHome();
-  try {
-    const port = await new Promise<number>((resolve) => {
-      const probe = net.createServer().listen(0, "127.0.0.1", () => {
-        const { port } = probe.address() as net.AddressInfo;
-        probe.close(() => resolve(port));
-      });
+const freePort = () =>
+  new Promise<number>((resolve) => {
+    const probe = net.createServer().listen(0, "127.0.0.1", () => {
+      const { port } = probe.address() as net.AddressInfo;
+      probe.close(() => resolve(port));
     });
-    fs.writeFileSync(path.join(home.vault, "System", "config.md"), `---\n${JSON.stringify({ local_model: { port } })}\n---\n`);
-    fs.writeFileSync(path.join(home.models, "tiny.gguf"), "");
-    // A stand-in for llama-server that takes a while to load, as a real model does, and records each start.
-    const dir = path.join(home.runtime, "llama");
-    fs.mkdirSync(dir, { recursive: true });
-    const starts = path.join(dir, "starts.txt");
-    fs.writeFileSync(
-      path.join(dir, "llama-server"),
-      `#!${process.execPath}
-const fs = require("node:fs"), http = require("node:http");
+  });
+
+const alive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * A home with a stand-in for llama-server that records each start. It answers after a while, as
+ * a real model does once loaded, or with mode "never" stays up without ever answering.
+ */
+async function localModelHome(fn: (x: { home: App["home"]; local: LocalModel; setPort: (port: number) => void; setMode: (mode: "slow" | "never") => void; pids: () => number[]; bin: string }) => Promise<void>) {
+  const { home, cleanup } = tempHome();
+  const dir = path.join(home.runtime, "llama");
+  const starts = path.join(dir, "starts.txt");
+  const pids = () => (fs.existsSync(starts) ? fs.readFileSync(starts, "utf8").trim().split("\n").filter(Boolean).map(Number) : []);
+  const setPort = (port: number) => fs.writeFileSync(path.join(home.vault, "System", "config.md"), `---\n${JSON.stringify({ local_model: { port } })}\n---\n`);
+  const setMode = (mode: string) => fs.writeFileSync(path.join(dir, "mode.txt"), mode);
+  setPort(await freePort());
+  fs.writeFileSync(path.join(home.models, "tiny.gguf"), "");
+  fs.mkdirSync(dir, { recursive: true });
+  setMode("slow");
+  const bin = path.join(dir, "llama-server");
+  fs.writeFileSync(
+    bin,
+    `#!${process.execPath}
+const fs = require("node:fs"), http = require("node:http"), path = require("node:path");
 fs.appendFileSync(${JSON.stringify(starts)}, process.pid + "\\n");
-const port = Number(process.argv[process.argv.indexOf("--port") + 1]);
-setTimeout(() => {
-  const server = http.createServer((_req, res) => res.end("ok"));
-  server.on("error", () => process.exit(1));
-  server.listen(port, "127.0.0.1");
-}, 1500);
+if (fs.readFileSync(path.join(__dirname, "mode.txt"), "utf8") === "never") setInterval(() => {}, 1000);
+else {
+  const port = Number(process.argv[process.argv.indexOf("--port") + 1]);
+  setTimeout(() => {
+    const server = http.createServer((_req, res) => res.end("ok"));
+    server.on("error", () => process.exit(1));
+    server.listen(port, "127.0.0.1");
+  }, 1500);
+}
 `,
-      { mode: 0o755 },
-    );
-    const local = new LocalModel(home, () => loadConfig(home));
-    try {
-      const urls = await Promise.all([local.ensureRunning(), local.ensureRunning()]);
-      assert.deepEqual(urls, [local.baseUrl, local.baseUrl]);
-      const pids = fs.readFileSync(starts, "utf8").trim().split("\n").map(Number);
-      assert.equal(pids.length, 1, "one server was started");
-      local.stop();
-      const alive = (pid: number) => {
-        try {
-          process.kill(pid, 0);
-          return true;
-        } catch {
-          return false;
-        }
-      };
-      for (let i = 0; i < 100 && pids.some(alive); i++) await sleep(20);
-      assert.ok(!pids.some(alive), "no server is left running after stop");
-    } finally {
-      local.stop();
-      for (const pid of fs.existsSync(starts) ? fs.readFileSync(starts, "utf8").trim().split("\n").map(Number) : []) {
-        try {
-          process.kill(pid);
-        } catch {
-          // already gone
-        }
+    { mode: 0o755 },
+  );
+  const local = new LocalModel(home, () => loadConfig(home));
+  try {
+    await fn({ home, local, setPort, setMode, pids, bin });
+  } finally {
+    local.stop();
+    for (const pid of pids()) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // already gone
       }
     }
-  } finally {
     cleanup();
   }
+}
+
+const gone = async (pids: number[]) => {
+  for (let i = 0; i < 100 && pids.some(alive); i++) await sleep(20);
+  return !pids.some(alive);
+};
+
+test("two first messages share one start of the local model server, and stop reaches it", { skip: process.platform === "win32" }, async () => {
+  await localModelHome(async ({ local, pids }) => {
+    const heard: string[] = [];
+    const urls = await Promise.all([local.ensureRunning((m) => heard.push(`a: ${m}`)), local.ensureRunning((m) => heard.push(`b: ${m}`))]);
+    assert.deepEqual(urls, [local.baseUrl, local.baseUrl]);
+    assert.equal(pids().length, 1, "one server was started");
+    assert.deepEqual(heard, ["a: Starting local model tiny.gguf …", "b: Starting local model tiny.gguf …"], "both callers hear how the start goes");
+    local.stop();
+    assert.ok(await gone(pids()), "no server is left running after stop");
+  });
+});
+
+test("a local model server started for another port is replaced", { skip: process.platform === "win32" }, async () => {
+  await localModelHome(async ({ local, setPort, pids }) => {
+    await local.ensureRunning();
+    const port = await freePort();
+    setPort(port);
+    assert.equal(await local.ensureRunning(), `http://127.0.0.1:${port}/v1`);
+    const [first, second] = pids();
+    assert.ok(second, "a server was started for the new port");
+    assert.ok(!alive(first!), "the one for the old port was stopped");
+  });
+});
+
+test("a local model server that never answers is given up on and started afresh next time", { skip: process.platform === "win32" }, async () => {
+  await localModelHome(async ({ local, setMode, pids }) => {
+    setMode("never");
+    local.readyTimeoutMs = 1000;
+    await assert.rejects(local.ensureRunning(), /did not become ready within 1 seconds/);
+    assert.ok(await gone(pids()), "the server that did not answer was stopped");
+    setMode("slow");
+    local.readyTimeoutMs = 10_000;
+    assert.equal(await local.ensureRunning(), local.baseUrl);
+    assert.equal(pids().length, 2);
+  });
+});
+
+test("stopping the local model ends a start that is waiting, and a server that cannot run is an error", { skip: process.platform === "win32" }, async () => {
+  await localModelHome(async ({ local, setMode, bin }) => {
+    setMode("never");
+    const pending = local.ensureRunning();
+    await sleep(300);
+    local.stop();
+    await assert.rejects(pending, /stopped/);
+
+    fs.chmodSync(bin, 0o644);
+    await assert.rejects(local.ensureRunning(), /could not be started: .*EACCES/);
+  });
 });

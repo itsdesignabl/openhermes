@@ -36,13 +36,26 @@ async function healthy(port: number): Promise<boolean> {
   }
 }
 
+/** A server this process started, with what it was started with. */
+interface Launched {
+  proc: ChildProcess;
+  /** The program and arguments, to notice when the settings ask for a different server. */
+  key: string;
+  /** Set when the program could not be started at all (missing, or not allowed to run). */
+  failed?: Error;
+}
+
+const running = (c: Launched) => !c.failed && c.proc.exitCode === null && c.proc.signalCode === null;
+
 /** Runs the bundled llama.cpp server from runtime/llama with a model from models/. Loopback only. */
 export class LocalModel {
-  private child?: ChildProcess;
-  /** The start in progress, which concurrent callers share instead of starting a second server. */
-  private starting?: Promise<string>;
-  /** Counts calls to `stop`, so a start that was waiting when the gateway stopped does not spawn afterwards. */
+  private child?: Launched;
+  /** The start in progress, which concurrent callers share, and everyone who wants to hear about it. */
+  private starting?: { promise: Promise<string>; listeners: Set<(msg: string) => void> };
+  /** Counts calls to `stop`, so a start that was waiting when the gateway stopped gives up. */
   private stops = 0;
+  /** How long a started server may take to answer before it is given up on. */
+  readyTimeoutMs = 300_000;
   constructor(private home: Home, private config: () => Config) {}
 
   get baseUrl(): string {
@@ -52,27 +65,40 @@ export class LocalModel {
   ensureRunning(onStatus: (msg: string) => void = () => {}): Promise<string> {
     // Two first messages can arrive together (two chats, or a chat and a heartbeat). A second
     // server could not take the port, so its turn would fail, and it would replace `child`.
-    if (this.starting) return this.starting;
-    const starting = this.start(onStatus).finally(() => {
-      if (this.starting === starting) this.starting = undefined;
+    if (this.starting) {
+      this.starting.listeners.add(onStatus);
+      return this.starting.promise;
+    }
+    const listeners = new Set([onStatus]);
+    const promise: Promise<string> = this.start((msg) => {
+      for (const l of listeners) l(msg);
+    }).finally(() => {
+      if (this.starting?.promise === promise) this.starting = undefined;
     });
-    this.starting = starting;
-    return starting;
+    this.starting = { promise, listeners };
+    return promise;
   }
 
   private async start(onStatus: (msg: string) => void): Promise<string> {
     const cfg = this.config().local_model;
     const stops = this.stops;
+    const stopped = () => new Error("The local model was stopped.");
+    const bin = findServerBinary(this.home);
+    const model = findModelFile(this.home, this.config());
+    const args = ["-m", model ?? "", "--host", "127.0.0.1", "--port", String(cfg.port), "-c", String(cfg.context_tokens), "--jinja", ...cfg.extra_args];
+    const key = JSON.stringify([bin, args]);
+    // A server started for other settings (another port or model file) would be waited for
+    // in vain, or answer with the wrong model: it makes way for one started as they now say.
+    if (this.child && this.child.key !== key) await this.retire(this.child);
+    if (stops !== this.stops) throw stopped();
     if (await healthy(cfg.port)) return this.baseUrl;
-    if (stops !== this.stops) throw new Error("The local model was stopped.");
+    if (stops !== this.stops) throw stopped();
     const logDir = path.join(this.home.data, "logs");
     let child = this.child;
     // A server started earlier that is still running (busy, or still loading) is waited for.
     // Only one that has exited is replaced, so `stop` always reaches the server that runs.
-    if (!child || child.exitCode !== null || child.signalCode !== null) {
-      const bin = findServerBinary(this.home);
+    if (!child || !running(child)) {
       if (!bin) throw new Error("The local model server is not installed. Run: openhermes model install --server");
-      const model = findModelFile(this.home, this.config());
       if (!model) {
         throw new Error(
           "No model file found. Put one .gguf file in the models folder (openhermes model install --url <link>), or set local_model.file in System/config.md.",
@@ -81,27 +107,49 @@ export class LocalModel {
       fs.mkdirSync(logDir, { recursive: true });
       const log = fs.openSync(path.join(logDir, "llama-server.log"), "a");
       onStatus(`Starting local model ${path.basename(model)} …`);
-      child = this.child = spawn(
-        bin,
-        ["-m", model, "--host", "127.0.0.1", "--port", String(cfg.port), "-c", String(cfg.context_tokens), "--jinja", ...cfg.extra_args],
-        { cwd: path.dirname(bin), stdio: ["ignore", log, log], windowsHide: true },
-      );
-    }
-    const deadline = Date.now() + 300_000;
-    while (Date.now() < deadline) {
-      if (child.exitCode !== null || child.signalCode !== null) {
-        throw new Error(`The model server stopped (exit code ${child.exitCode ?? child.signalCode}). See ${this.home.display(path.join(logDir, "llama-server.log"))}`);
+      let proc: ChildProcess;
+      try {
+        proc = spawn(bin, args, { cwd: path.dirname(bin), stdio: ["ignore", log, log], windowsHide: true });
+      } finally {
+        fs.closeSync(log); // the server has its own copy
       }
-      if (await healthy(cfg.port)) return this.baseUrl;
+      const launched: Launched = { proc, key };
+      // Without a listener a program that cannot be started would take the whole process down.
+      proc.on("error", (err) => (launched.failed = err));
+      child = this.child = launched;
+    }
+    const deadline = Date.now() + this.readyTimeoutMs;
+    while (Date.now() < deadline) {
+      if (stops !== this.stops) throw stopped();
+      if (child.failed) throw new Error(`The model server could not be started: ${child.failed.message}`);
+      if (!running(child)) {
+        throw new Error(`The model server stopped (exit code ${child.proc.exitCode ?? child.proc.signalCode}). See ${this.home.display(path.join(logDir, "llama-server.log"))}`);
+      }
+      if (await healthy(cfg.port)) {
+        if (stops !== this.stops) throw stopped();
+        return this.baseUrl;
+      }
       await new Promise((r) => setTimeout(r, 500));
     }
-    this.stop();
-    throw new Error("The model server did not become ready within 5 minutes.");
+    // A server that runs but never answers would otherwise be waited for again by every later turn.
+    await this.retire(child);
+    const minutes = this.readyTimeoutMs / 60_000;
+    throw new Error(`The model server did not become ready within ${minutes >= 1 ? `${Math.round(minutes)} minutes` : `${Math.round(this.readyTimeoutMs / 1000)} seconds`}.`);
+  }
+
+  /** Stops a server this process started and waits until it is gone, so its port and memory are free. */
+  private async retire(child: Launched): Promise<void> {
+    if (this.child === child) this.child = undefined;
+    if (!running(child)) return;
+    const gone = new Promise((r) => child.proc.once("exit", r));
+    child.proc.kill();
+    await Promise.race([gone, new Promise((r) => setTimeout(r, 10_000).unref())]);
+    if (running(child)) child.proc.kill("SIGKILL");
   }
 
   stop(): void {
     this.stops++;
-    this.child?.kill();
+    this.child?.proc.kill();
     this.child = undefined;
     this.starting = undefined;
   }

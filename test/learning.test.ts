@@ -244,6 +244,21 @@ test("policies decide what a review may do: ask sends memory to the Inbox, deny 
   );
 });
 
+test("a suggestion with whitespace around its text is filed in the Inbox only once", async () => {
+  await withApp(
+    [],
+    async ({ app }) => {
+      const proposals = [
+        { kind: "memory.add" as const, target: "user" as const, text: "Has two cats\n" },
+        { kind: "memory.replace" as const, target: "user" as const, old_text: "Lives in Oslo", new_text: "  Lives in Bergen\n" },
+      ];
+      for (let i = 0; i < 3; i++) await app.learner.process(proposals, { agent: "main", session: "s" });
+      assert.deepEqual(app.learner.pending().map((i) => i.title), ["Remember (user): Has two cats", 'Update memory (user): "Lives in Oslo" → "Lives in Bergen"']);
+    },
+    { policies: { "memory.edit": "ask" } },
+  );
+});
+
 test("the agent cannot approve its own suggestions or write into the Inbox", async () => {
   await withApp(
     [

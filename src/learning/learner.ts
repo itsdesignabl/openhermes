@@ -5,7 +5,7 @@ import type { Session } from "../agent/session.js";
 import { parseDuration } from "../gateway/cron.js";
 import type { ChatMessage } from "../provider/openai.js";
 import { consolidateMemory, curate, type CuratorReport } from "./curator.js";
-import { createInboxNote, findPending, inboxDir, listInbox, readInboxNote, resolveInboxItem, type InboxItem, type Resolution } from "./inbox.js";
+import { asFiled, createInboxNote, findPending, inboxDir, listInbox, readInboxNote, resolveInboxItem, type InboxItem, type Resolution } from "./inbox.js";
 import { applyProposal, describe, memoryLimit, policyActionFor, ProposalError, type Proposal, type ProposalOrigin } from "./proposals.js";
 import { reflect, renderTranscript } from "./reflect.js";
 import { scanText } from "./scanner.js";
@@ -150,7 +150,8 @@ export class Learner {
     const outcome: ReflectionOutcome = { session: origin.session, applied: [], pending: [], skipped: [] };
     const waiting = new Set(listInbox(this.app.home).filter((i) => i.status === "pending").map((i) => i.title));
     for (const p of proposals) {
-      const title = describe(p);
+      // titles are compared with those read back from the Inbox, so they are made from the same, trimmed, text
+      const title = describe(asFiled(p));
       // a skill the agent drafts is held to the same checks as an imported one
       const text = p.kind === "skill.create" ? p.body : p.kind === "skill.patch" ? p.new_text : "";
       const blocked = text ? scanText(text, "SKILL.md").find((f) => f.severity === "block") : undefined;
@@ -167,7 +168,7 @@ export class Learner {
           outcome.skipped.push(`${title} (already waiting in the Inbox)`);
           continue;
         }
-        const item = createInboxNote(this.app.home, p, origin, REASONS[action] ?? "your policy asks for it");
+        const item = createInboxNote(this.app.home, asFiled(p), origin, REASONS[action] ?? "your policy asks for it");
         waiting.add(title);
         this.app.recordWrite(item.file);
         outcome.pending.push(title);

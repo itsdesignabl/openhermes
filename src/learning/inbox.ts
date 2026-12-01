@@ -41,6 +41,15 @@ function joinContent(fields: Record<string, unknown>, content: string): unknown 
   return { ...fields, text };
 }
 
+/**
+ * The proposal as it reads back from its Inbox note, where the content is trimmed.
+ * Describing and filing this form keeps a suggestion that only differs in surrounding whitespace from being filed twice.
+ */
+export function asFiled(p: Proposal): Proposal {
+  const { fields, content } = splitContent(p);
+  return joinContent(fields, content) as Proposal;
+}
+
 export function inboxDir(home: Home): string {
   return path.join(home.vault, "Inbox");
 }

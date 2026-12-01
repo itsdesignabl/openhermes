@@ -250,7 +250,11 @@ export async function main(argv: string[]): Promise<number> {
       if (what === "vault") {
         const src = positional ?? values.source;
         if (!src) throw new Error("Give the folder to copy: openhermes import vault <folder>");
-        const r = importVault(home, src);
+        const r = importVault(home, src, { dryRun });
+        if (dryRun) {
+          console.log(`Dry run: nothing was written. ${r.files} files would be copied to ${home.display(r.dest)}.`);
+          return 0;
+        }
         await commit(`Import notes from ${src}`);
         console.log(`Copied ${r.files} files to ${home.display(r.dest)}. The original was not changed.`);
         return 0;
@@ -267,7 +271,7 @@ export async function main(argv: string[]): Promise<number> {
         }
         return 0;
       }
-      throw new Error("Use: openhermes import openclaw | hermes [--source <folder>] [--dry-run] [--agent <name>]   or   openhermes import vault <folder>");
+      throw new Error("Use: openhermes import openclaw | hermes [--source <folder>] [--dry-run] [--agent <name>]   or   openhermes import vault <folder> [--dry-run]");
     }
 
     case "inbox": {

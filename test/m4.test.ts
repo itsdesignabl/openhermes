@@ -204,6 +204,31 @@ test("import vault: copies notes into Imports, leaving out settings, history and
   }
 });
 
+test("import vault --dry-run says what would be copied and changes nothing", async () => {
+  const { home, outside, cleanup } = tempHome();
+  const lines: string[] = [];
+  const log = console.log;
+  console.log = (...a: unknown[]) => void lines.push(a.join(" "));
+  try {
+    const src = path.join(outside, "notes");
+    w(path.join(src, "a.md"), "# A\n");
+    w(path.join(src, "sub", "b.md"), "# B\n");
+    w(path.join(src, ".obsidian", "app.json"), "{}");
+    const before = snapshot(home.root);
+    assert.equal(await main(["--home", home.root, "import", "vault", src, "--dry-run"]), 0);
+    assert.equal(lines.join("\n"), "Dry run: nothing was written. 2 files would be copied to vault/Imports/notes.");
+    assert.deepEqual(snapshot(home.root), before, "no files copied and no commit made");
+    assert.ok(!fs.existsSync(path.join(home.vault, "Imports", "notes")));
+    // the real import copies the same files the dry run counted
+    lines.length = 0;
+    assert.equal(await main(["--home", home.root, "import", "vault", src]), 0);
+    assert.match(lines[0]!, /^Copied 2 files to vault\/Imports\/notes\./);
+  } finally {
+    console.log = log;
+    cleanup();
+  }
+});
+
 // ---------- tool servers (MCP) ----------
 
 const MCP_STDIO = `

@@ -272,8 +272,11 @@ export function importAgent(home: Home, config: Config, kind: SourceKind, source
   return report;
 }
 
-/** Copies an existing notes folder (for example another Obsidian vault) into Imports. The original is not changed. */
-export function importVault(home: Home, sourceDir: string): { dest: string; files: number } {
+/**
+ * Copies an existing notes folder (for example another Obsidian vault) into Imports. The original is not changed.
+ * With dryRun, it only counts what would be copied and where, and writes nothing.
+ */
+export function importVault(home: Home, sourceDir: string, opts: { dryRun?: boolean } = {}): { dest: string; files: number } {
   const source = path.resolve(sourceDir);
   if (!fs.existsSync(source) || !fs.statSync(source).isDirectory()) throw new Error(`${sourceDir} is not a folder.`);
   if (home.isInside(source)) throw new Error("That folder is already inside the OpenHermes home folder.");
@@ -282,20 +285,29 @@ export function importVault(home: Home, sourceDir: string): { dest: string; file
   home.resolveInside(dest);
   let files = 0;
   let bytes = 0;
-  fs.cpSync(source, dest, {
-    recursive: true,
-    filter: (s) => {
-      const st = fs.lstatSync(s);
-      // settings, history and trash of the other vault are not notes; links could point anywhere
-      if (st.isSymbolicLink() || (s !== source && path.basename(s).startsWith("."))) return false;
-      if (st.isFile()) {
-        files++;
-        bytes += st.size;
-        if (files > 50_000 || bytes > 2 * 1024 ** 3) throw new Error("The folder is larger than 50,000 files or 2 GB. Import a part of it.");
+  const keep = (s: string) => {
+    const st = fs.lstatSync(s);
+    // settings, history and trash of the other vault are not notes; links could point anywhere
+    if (st.isSymbolicLink() || (s !== source && path.basename(s).startsWith("."))) return false;
+    if (st.isFile()) {
+      files++;
+      bytes += st.size;
+      if (files > 50_000 || bytes > 2 * 1024 ** 3) throw new Error("The folder is larger than 50,000 files or 2 GB. Import a part of it.");
+    }
+    return true;
+  };
+  if (opts.dryRun) {
+    // the same walk the copy makes, so the count and the size limit match a real import
+    const walk = (dir: string): void => {
+      for (const name of fs.readdirSync(dir)) {
+        const s = path.join(dir, name);
+        if (keep(s) && fs.lstatSync(s).isDirectory()) walk(s);
       }
-      return true;
-    },
-  });
+    };
+    walk(source);
+    return { dest, files };
+  }
+  fs.cpSync(source, dest, { recursive: true, filter: keep });
   writeAtomic(`${dest}.source.md`, formatNote({ imported_from: source, imported_at: new Date().toISOString(), files }, `Copy of \`${source}\`. The original was not changed, and later changes to it do not appear here.\n`));
   return { dest, files };
 }

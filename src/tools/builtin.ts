@@ -4,7 +4,7 @@ import { z } from "zod";
 import type { PolicyAction } from "../kernel/config.js";
 import { mentionsControlFiles } from "../kernel/guard.js";
 import { ContainmentError } from "../kernel/home.js";
-import { effectiveTrust, keepSkillTrust } from "../learning/scanner.js";
+import { effectiveTrust, keepSkillTrust, skillProps } from "../learning/scanner.js";
 import { formatNote } from "../vault/frontmatter.js";
 import { defineTool, type Tool, type ToolContext } from "./types.js";
 
@@ -51,9 +51,26 @@ function isSkillFile(ctx: ToolContext, abs: string): boolean {
   return /^skills\/[^/]+\/skill\.md$/i.test(rel);
 }
 
-/** What to write: for a SKILL.md, the content with its trust and provenance taken from the file as it was. */
-function guardSkillTrust(ctx: ToolContext, abs: string, before: () => string | undefined, content: string): string {
-  return isSkillFile(ctx, abs) ? keepSkillTrust(before(), content) : content;
+/** Refuses a SKILL.md whose properties cannot be read, before anyone is asked to approve the write. */
+function checkSkillProps(ctx: ToolContext, abs: string, content: string): void {
+  if (isSkillFile(ctx, abs)) skillProps(content);
+}
+
+/**
+ * What to write: for a SKILL.md, the content with its trust and provenance taken from the file as it was,
+ * and a sentence telling the agent when what it wrote there was not used, so it does not believe it approved the skill.
+ */
+function guardSkillTrust(ctx: ToolContext, abs: string, before: () => string | undefined, content: string): { text: string; note: string } {
+  if (!isSkillFile(ctx, abs)) return { text: content, note: "" };
+  const kept = keepSkillTrust(before(), content);
+  const name = path.basename(path.dirname(abs));
+  const note =
+    kept.changed === "review"
+      ? ` The skill is imported, so this change puts it back under review until the user approves it with: openhermes skills trust ${name}`
+      : kept.changed === "kept"
+        ? ` The skill's trust and provenance were kept as they were: only the user can approve a skill (openhermes skills trust ${name}).`
+        : "";
+  return { text: kept.text, note };
 }
 
 function hasScripts(dir: string): boolean {
@@ -119,13 +136,15 @@ const writeFile = defineTool({
   async run({ path: p, content }, ctx) {
     const abs = resolveUserPath(ctx, p);
     protectSystem(ctx, abs);
+    checkSkillProps(ctx, abs, content);
     const action = writeAction(ctx, abs);
     if (action) await ctx.policy.check(action, `write ${ctx.home.display(abs)}`);
     // the file as it is now, after any approval: the user may have approved or blocked the skill meanwhile
     const before = () => (fs.existsSync(abs) ? fs.readFileSync(abs, "utf8") : undefined);
-    writeAtomic(abs, guardSkillTrust(ctx, abs, before, content));
+    const { text, note } = guardSkillTrust(ctx, abs, before, content);
+    writeAtomic(abs, text);
     ctx.wrote(abs);
-    return `Wrote ${ctx.home.display(abs)} (${content.length} characters).`;
+    return `Wrote ${ctx.home.display(abs)} (${text.length} characters).${note}`;
   },
 });
 
@@ -144,15 +163,16 @@ const editFile = defineTool({
       if (count > 1) throw new Error(`old_text appears ${count} times. Include more surrounding text so it is unique.`);
       return text;
     };
-    find(); // fail early, before asking anyone for approval
+    checkSkillProps(ctx, abs, find().replace(old_text, () => new_text)); // fail early, before asking anyone for approval
     const action = writeAction(ctx, abs);
     if (action) await ctx.policy.check(action, `edit ${ctx.home.display(abs)}`);
     // Read again at the moment of writing: while approval was pending, the user or another
     // conversation may have changed the file, and that change must not be overwritten.
     const before = find();
-    writeAtomic(abs, guardSkillTrust(ctx, abs, () => before, before.replace(old_text, () => new_text)));
+    const { text, note } = guardSkillTrust(ctx, abs, () => before, before.replace(old_text, () => new_text));
+    writeAtomic(abs, text);
     ctx.wrote(abs);
-    return `Edited ${ctx.home.display(abs)}.`;
+    return `Edited ${ctx.home.display(abs)}.${note}`;
   },
 });
 

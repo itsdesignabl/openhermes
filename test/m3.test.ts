@@ -6,7 +6,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { App } from "../src/app.js";
 import { DockerBackend } from "../src/backend/docker.js";
-import { exec } from "../src/backend/exec.js";
+import { exec, stopRunningCommands } from "../src/backend/exec.js";
 import { hitTimeLimit } from "../src/backend/types.js";
 import { shellQuote } from "../src/backend/ssh.js";
 import { Gateway } from "../src/gateway/gateway.js";
@@ -402,6 +402,103 @@ test("a command that leaves a child running returns when the command itself ends
   const killed = await exec("sh -c 'sleep 20; echo never' & pid=$!; sleep 0.3; kill -KILL $pid; wait $pid; exit 137", [], { shell: true, timeoutS: 30 });
   assert.equal(killed.code, 137);
   assert.ok(Date.now() - started < 5000, "neither call waited for the leftover sleep");
+});
+
+/** A command whose background program writes `survived` two seconds in, unless it is stopped first. */
+function lingering(dir: string) {
+  const survived = path.join(dir, "survived");
+  const started = path.join(dir, "started");
+  const command = `(sleep 2; echo yes > ${JSON.stringify(survived)}) & echo $! > ${JSON.stringify(started)}; wait`;
+  return {
+    command,
+    survived,
+    async waitStarted() {
+      const t = Date.now();
+      while (!fs.existsSync(started) || !fs.readFileSync(started, "utf8").trim()) {
+        assert.ok(Date.now() - t < 10000, "the command started");
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    },
+    /** Waits past the two seconds and cleans up anything that did survive. */
+    async outlived(): Promise<boolean> {
+      await new Promise((r) => setTimeout(r, 2500));
+      try {
+        process.kill(Number(fs.readFileSync(started, "utf8").trim()), "SIGKILL");
+      } catch {
+        // already gone
+      }
+      return fs.existsSync(survived);
+    },
+  };
+}
+
+const posixOnly = { skip: process.platform === "win32" ? "uses a POSIX shell" : false };
+
+test("stopping the running commands stops each one and what it started, and says why", posixOnly, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "oh-stop-"));
+  try {
+    const l = lingering(dir);
+    const started = Date.now();
+    const pending = exec(l.command, [], { shell: true, timeoutS: 60 });
+    await l.waitStarted();
+    assert.equal(stopRunningCommands(), 1);
+    const result = await pending;
+    assert.ok(Date.now() - started < 5000, "returned when stopped, not at the time limit");
+    assert.equal(result.code, null);
+    assert.match(result.output, /\[stopped: OpenHermes is shutting down\]$/);
+    assert.equal(await l.outlived(), false, "the program the command started was still running");
+    assert.equal(stopRunningCommands(), 0, "a finished command is no longer on the list");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("App.stop() stops a command that is still running instead of waiting out its time limit", posixOnly, async () => {
+  const { home, cleanup } = tempHome();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "oh-stop-"));
+  try {
+    fs.writeFileSync(path.join(home.vault, "System", "config.md"), `---\n${JSON.stringify({ learning: { enabled: false }, backend: { type: "local" } })}\n---\n`);
+    const l = lingering(dir);
+    const provider = new ScriptedProvider([{ calls: [cmd(l.command)] }, { content: "done" }]);
+    const app = await App.start(home, { provider, watch: false, approver: async () => true });
+    const logs: string[] = [];
+    app.bus.on("log", (e) => void logs.push(e.message));
+    const turn = app.send("run it");
+    await l.waitStarted();
+    const started = Date.now();
+    await app.stop();
+    assert.ok(Date.now() - started < 5000, "stop did not wait for the command's time limit");
+    await turn;
+    assert.match(provider.lastToolOutputs()[0]!, /\[stopped: OpenHermes is shutting down\]/);
+    assert.ok(logs.includes("Stopped 1 running command: OpenHermes is shutting down."));
+    assert.equal(await l.outlived(), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    cleanup();
+  }
+});
+
+test("commands are stopped when the process exits without a clean stop, or is ended by a signal", posixOnly, async () => {
+  const execUrl = new URL("../src/backend/exec.js", import.meta.url).href;
+  for (const how of ["exit", "signal"] as const) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "oh-stop-"));
+    try {
+      const l = lingering(dir);
+      const script =
+        `const { exec, stopCommandsOnSignals } = await import(${JSON.stringify(execUrl)});` +
+        `stopCommandsOnSignals();` +
+        `exec(${JSON.stringify(l.command)}, [], { shell: true, timeoutS: 60 });` +
+        `const fs = await import("node:fs");` +
+        `const t = setInterval(() => { if (fs.existsSync(${JSON.stringify(path.join(dir, "started"))})) {` +
+        (how === "exit" ? `process.exit(0);` : `process.kill(process.pid, "SIGTERM");`) +
+        `} }, 20);`;
+      const child = spawnSync(process.execPath, ["--input-type=module", "-e", script], { timeout: 15000 });
+      assert.equal(child.status, how === "exit" ? 0 : 143, `${how}: ${child.stderr}`);
+      assert.equal(await l.outlived(), false, `${how}: the command outlived the process`);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
 });
 
 test("an unknown backend refuses commands instead of guessing", async () => {

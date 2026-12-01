@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { parseNote } from "../vault/frontmatter.js";
+import { formatNote, parseNote } from "../vault/frontmatter.js";
 
 export interface Finding {
   /** "block": the skill must not be used. "warn": worth a look before approving. */
@@ -130,4 +130,35 @@ export function effectiveTrust(skillFile: string): Trust {
   if (data.provenance?.source !== "import") return data.trust === "review" ? "review" : "trusted";
   if (data.trust !== "trusted") return "review";
   return data.provenance.approved_hash === skillTreeHash(path.dirname(skillFile)) ? "trusted" : "review";
+}
+
+/**
+ * What a SKILL.md holds when the agent writes it with its file tools. Only the user raises a skill's
+ * trust (`openhermes skills trust`), so the `trust` and `provenance` the agent wrote are replaced by
+ * what the file held before. An imported skill the agent changes goes back under review, and a blocked
+ * one stays blocked. A new skill gets no provenance, so it counts as one the agent wrote itself.
+ * `before` is the file as it was before this write, or undefined when it did not exist.
+ */
+export function keepSkillTrust(before: string | undefined, after: string): string {
+  const note = parseNote<Record<string, any>>(after); // invalid properties are refused, not written
+  if (!note.data || typeof note.data !== "object" || Array.isArray(note.data)) throw new Error("The properties at the top of SKILL.md must be a YAML mapping.");
+  const data = { ...note.data };
+  delete data.trust;
+  delete data.provenance;
+  if (before === undefined) {
+    // the agent may mark its own new skill as less trusted, never as approved or imported
+    if (note.data.trust === "review" || note.data.trust === "blocked") data.trust = note.data.trust;
+    return formatNote(data, note.body);
+  }
+  let old: Record<string, any>;
+  try {
+    old = parseNote<Record<string, any>>(before).data ?? {};
+  } catch {
+    // what the skill was is unknown, so it waits for the user to approve it
+    return formatNote({ ...data, trust: "review" }, note.body);
+  }
+  if (old.trust !== undefined) data.trust = old.trust;
+  if (old.provenance !== undefined) data.provenance = old.provenance;
+  if (old.provenance?.source === "import" && old.trust !== "blocked") data.trust = "review";
+  return formatNote(data, note.body);
 }

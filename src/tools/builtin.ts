@@ -4,7 +4,7 @@ import { z } from "zod";
 import type { PolicyAction } from "../kernel/config.js";
 import { mentionsControlFiles } from "../kernel/guard.js";
 import { ContainmentError } from "../kernel/home.js";
-import { effectiveTrust } from "../learning/scanner.js";
+import { effectiveTrust, keepSkillTrust } from "../learning/scanner.js";
 import { formatNote } from "../vault/frontmatter.js";
 import { defineTool, type Tool, type ToolContext } from "./types.js";
 
@@ -43,6 +43,17 @@ function writeAction(ctx: ToolContext, abs: string): PolicyAction | null {
     return isScript || hasScripts(skillDir) ? "skill.edit_executable" : "skill.edit";
   }
   return "vault.write";
+}
+
+/** True for the SKILL.md of a skill, by where the file really is. Its trust is the user's to raise, not the agent's. */
+function isSkillFile(ctx: ToolContext, abs: string): boolean {
+  const rel = path.relative(ctx.home.realpath(ctx.home.vault), ctx.home.realpath(abs)).split(path.sep).join("/");
+  return /^skills\/[^/]+\/skill\.md$/i.test(rel);
+}
+
+/** What to write: for a SKILL.md, the content with its trust and provenance taken from the file as it was. */
+function guardSkillTrust(ctx: ToolContext, abs: string, before: () => string | undefined, content: string): string {
+  return isSkillFile(ctx, abs) ? keepSkillTrust(before(), content) : content;
 }
 
 function hasScripts(dir: string): boolean {
@@ -110,7 +121,9 @@ const writeFile = defineTool({
     protectSystem(ctx, abs);
     const action = writeAction(ctx, abs);
     if (action) await ctx.policy.check(action, `write ${ctx.home.display(abs)}`);
-    writeAtomic(abs, content);
+    // the file as it is now, after any approval: the user may have approved or blocked the skill meanwhile
+    const before = () => (fs.existsSync(abs) ? fs.readFileSync(abs, "utf8") : undefined);
+    writeAtomic(abs, guardSkillTrust(ctx, abs, before, content));
     ctx.wrote(abs);
     return `Wrote ${ctx.home.display(abs)} (${content.length} characters).`;
   },
@@ -136,7 +149,8 @@ const editFile = defineTool({
     if (action) await ctx.policy.check(action, `edit ${ctx.home.display(abs)}`);
     // Read again at the moment of writing: while approval was pending, the user or another
     // conversation may have changed the file, and that change must not be overwritten.
-    writeAtomic(abs, find().replace(old_text, () => new_text));
+    const before = find();
+    writeAtomic(abs, guardSkillTrust(ctx, abs, () => before, before.replace(old_text, () => new_text)));
     ctx.wrote(abs);
     return `Edited ${ctx.home.display(abs)}.`;
   },

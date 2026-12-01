@@ -71,9 +71,11 @@ export class TelegramChannel implements Channel {
   }
 
   private handle(msg: any): void {
-    if (!msg?.text || !msg.from || msg.from.is_bot) return;
+    // a photo or file with a caption: the caption is the message
+    const body: unknown = msg?.text ?? msg?.caption;
+    if (typeof body !== "string" || !body || !msg.from || msg.from.is_bot) return;
     const isGroup = msg.chat.type !== "private";
-    const { text, mentioned } = takeMentions(msg.text, this.me.username, msg.entities);
+    const { text, mentioned } = takeMentions(body, this.me.username, msg.text !== undefined ? msg.entities : msg.caption_entities);
     this.ctx.onMessage({
       channel: this.name,
       peer: String(msg.chat.id),
@@ -111,20 +113,38 @@ export class TelegramChannel implements Channel {
 export class FatalChannelError extends Error {}
 
 /**
- * Finds the mentions of the bot (@name) in a message and removes them from its text. Telegram marks
- * each mention in the message's entities; without those, @name counts only as a whole word, so a
+ * Finds the mentions of the bot in a message and removes them from its text: "@name", and the
+ * "@name" that a group command addressed to the bot ends with ("/status@name" becomes "/status").
+ * Telegram marks these in the message's entities. When the entities show none for this bot (or
+ * there are none), the text is searched instead, where @name counts only as a whole word, so a
  * message for @name_backup is not taken as one for @name.
  */
 export function takeMentions(text: string, username: string, entities?: unknown): { text: string; mentioned: boolean } {
   if (!username) return { text: text.trim(), mentioned: false };
   const tag = `@${username}`.toLowerCase();
-  const ranges: [number, number][] = Array.isArray(entities)
-    ? entities
-        .filter((e) => e?.type === "mention" && text.slice(e.offset, e.offset + e.length).toLowerCase() === tag)
-        .map((e) => [e.offset, e.offset + e.length])
-    : [...text.matchAll(new RegExp(`(?<!\\w)${escapeRegExp(tag)}(?!\\w)`, "gi"))].map((m) => [m.index, m.index + m[0].length]);
+  let ranges: [number, number][] = [];
+  for (const e of Array.isArray(entities) ? entities : []) {
+    if (typeof e?.offset !== "number" || typeof e?.length !== "number") continue;
+    const end = e.offset + e.length;
+    const part = text.slice(e.offset, end).toLowerCase();
+    if (e.type === "mention" && part === tag) ranges.push([e.offset, end]);
+    else if (e.type === "bot_command" && part.length > tag.length && part.endsWith(tag)) ranges.push([end - tag.length, end]);
+  }
+  if (!ranges.length) {
+    // a letter, digit or _ just before or after means it is part of another word, except a /command
+    const word = "[\\p{L}\\p{N}_]";
+    const re = new RegExp(`(?:(?<!${word})|(?<=/${word}+))${escapeRegExp(tag)}(?!${word})`, "giu");
+    ranges = [...text.matchAll(re)].map((m) => [m.index, m.index + m[0].length]);
+  }
   let rest = text;
-  for (const [from, to] of ranges.sort((a, b) => b[0] - a[0])) rest = rest.slice(0, from) + rest.slice(to);
+  for (const [from, to] of ranges.sort((a, b) => b[0] - a[0])) {
+    const before = rest.slice(0, from);
+    let after = rest.slice(to);
+    // no double space where a mention was, and no "," or ":" left from "@name, do this"
+    if (!before.trim()) after = after.replace(/^[,:]/, "");
+    if (/(^|\s)$/.test(before)) after = after.replace(/^[ \t]+/, "");
+    rest = before + after;
+  }
   return { text: rest.trim(), mentioned: ranges.length > 0 };
 }
 

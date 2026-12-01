@@ -35,18 +35,23 @@ function assertNotSecret(ctx: ToolContext, abs: string): void {
 
 /**
  * Which policy governs a write to this path. The directory that is really written decides, not the name the caller used.
- * `content` is the text the file will hold after the write.
+ * `texts` are the file's text before the write (when it exists) and after it.
  */
-function writeAction(ctx: ToolContext, abs: string, content: string): PolicyAction | null {
+function writeAction(ctx: ToolContext, abs: string, texts: (string | undefined)[]): PolicyAction | null {
   const rel = path.relative(ctx.home.realpath(ctx.home.vault), ctx.home.realpath(abs)).split(path.sep).join("/");
   if (rel.startsWith("..") || path.isAbsolute(rel)) return null; // workspace/ and other home areas: no approval needed
-  if (rel.startsWith("Memory/")) return "memory.edit";
-  if (rel.startsWith("Skills/")) {
+  // Folder names are compared without case: on Windows and macOS "skills/" is the same folder as "Skills/",
+  // and when it does not exist yet the real path keeps the spelling the caller used.
+  const lower = rel.toLowerCase();
+  if (lower.startsWith("memory/")) return "memory.edit";
+  if (lower.startsWith("skills/")) {
     const skillDir = path.join(ctx.home.vault, "Skills", rel.split("/")[1] ?? "");
-    const isScript = !rel.toLowerCase().endsWith(".md");
-    // A SKILL.md with a code block to run is as executable as a script beside it, so the new
-    // text is checked the same way the review of a proposed skill checks it.
-    return isScript || hasScripts(skillDir) || hasExecutableSteps(content) ? "skill.edit_executable" : "skill.edit";
+    const isScript = !lower.endsWith(".md");
+    // A SKILL.md with a code block to run is as executable as a script beside it. As in the review of a
+    // proposed skill, both the text it replaces and the new text count: removing or rewriting approved
+    // commands needs the same approval as adding them.
+    const runsCommands = texts.some((t) => t !== undefined && hasExecutableSteps(t));
+    return isScript || hasScripts(skillDir) || runsCommands ? "skill.edit_executable" : "skill.edit";
   }
   return "vault.write";
 }
@@ -114,7 +119,7 @@ const writeFile = defineTool({
   async run({ path: p, content }, ctx) {
     const abs = resolveUserPath(ctx, p);
     protectSystem(ctx, abs);
-    const action = writeAction(ctx, abs, content);
+    const action = writeAction(ctx, abs, [fs.existsSync(abs) && fs.statSync(abs).isFile() ? fs.readFileSync(abs, "utf8") : undefined, content]);
     if (action) await ctx.policy.check(action, `write ${ctx.home.display(abs)}`);
     writeAtomic(abs, content);
     ctx.wrote(abs);
@@ -137,12 +142,21 @@ const editFile = defineTool({
       if (count > 1) throw new Error(`old_text appears ${count} times. Include more surrounding text so it is unique.`);
       return text;
     };
-    // Fail early, before asking anyone for approval. The policy is chosen from the text as it will be after the edit.
-    const action = writeAction(ctx, abs, find().replace(old_text, () => new_text));
+    // Fail early, before asking anyone for approval. The policy is chosen from the text before and after the edit.
+    const current = find();
+    const action = writeAction(ctx, abs, [current, current.replace(old_text, () => new_text)]);
     if (action) await ctx.policy.check(action, `edit ${ctx.home.display(abs)}`);
     // Read again at the moment of writing: while approval was pending, the user or another
     // conversation may have changed the file, and that change must not be overwritten.
-    writeAtomic(abs, find().replace(old_text, () => new_text));
+    const latest = find();
+    const next = latest.replace(old_text, () => new_text);
+    // What is really written must not need more than what was approved: two edits that are plain on
+    // their own can together open a code block to run.
+    if (latest !== current) {
+      const now = writeAction(ctx, abs, [latest, next]);
+      if (now && now !== action) await ctx.policy.check(now, `edit ${ctx.home.display(abs)}`);
+    }
+    writeAtomic(abs, next);
     ctx.wrote(abs);
     return `Edited ${ctx.home.display(abs)}.`;
   },

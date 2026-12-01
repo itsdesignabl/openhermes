@@ -595,6 +595,10 @@ export class App {
     const old = session.history.slice(0, count > 0 ? count : session.history.length);
     // the summarising call has to fit the window too
     const room = Math.max(1500, Math.floor((budget.windowTokens - budget.reserveTokens - 400) * budget.charsPerToken) - session.summary.length);
+    // A new conversation can be started while the model writes (`newSession` does not wait): the
+    // session is cleared, or replaced when another agent takes the key. The summary describes the
+    // old conversation, so it must not land in the new one.
+    const resets = session.resets;
     const provider = await this.getProvider(agent);
     const result = await provider.chat(
       [
@@ -605,6 +609,10 @@ export class App {
     );
     const summary = result.content.replace(/<think>[\s\S]*?<\/think>/g, "").trim().slice(0, this.config.session.summary_max_chars);
     if (!summary) return; // nothing usable: the turns stay, and are simply left out when they do not fit
+    if (session.resets !== resets || this.sessions.get(session.key) !== session) {
+      void this.bus.emit("log", { level: "info", message: "Left out a summary of an earlier conversation: a new one was started while it was written." });
+      return;
+    }
     session.compact(count, summary);
   }
 

@@ -4,12 +4,6 @@ import type { Home } from "../kernel/home.js";
 import type { ChatMessage } from "../provider/openai.js";
 import { formatNote } from "../vault/frontmatter.js";
 
-/**
- * Notes chosen by live sessions in this process. A note is written only with the first message,
- * so two conversations started in the same second would otherwise both find the name free.
- */
-const claimed = new Set<string>();
-
 function safe(key: string): string {
   return key.replace(/[^A-Za-z0-9_-]+/g, "_").slice(0, 80);
 }
@@ -36,9 +30,9 @@ export class Session {
     if (opts.resume && fs.existsSync(this.stateFile)) {
       try {
         const state = JSON.parse(fs.readFileSync(this.stateFile, "utf8")) as { id: string; file: string; history: ChatMessage[]; reflected?: number; lastActive?: number; summary?: string };
-        this.id = state.id;
         this.file = home.resolveInside(state.file, home.vault);
-        claimed.add(this.file);
+        // the note's name is the id, also for notes that had to take a suffix
+        this.id = path.basename(this.file, ".md");
         this.history = state.history;
         this.reflected = Math.min(state.reflected ?? 0, state.history.length);
         this.lastActive = state.lastActive ?? Date.now();
@@ -58,17 +52,38 @@ export class Session {
     const local = this.key.endsWith(":local");
     const base = local ? stamp : `${stamp}-${safe(this.key)}`;
     const note = (id: string) => path.join(this.home.vault, "Sessions", `${id}.md`);
-    // The id follows the note's name, so two sessions never share one (events are told apart by it).
+    // A conversation that never got a message leaves no empty note behind.
+    if (this.file) this.release();
+    // The note is claimed now, by creating it empty, though it is written only with the first
+    // message: two conversations started in the same second (by two agents, or two processes)
+    // would otherwise both find the name free. The id follows the note's name, so they never
+    // share one either, and their events are told apart.
+    fs.mkdirSync(path.join(this.home.vault, "Sessions"), { recursive: true });
     let id = base;
-    for (let i = 2; fs.existsSync(note(id)) || claimed.has(note(id)); i++) id = `${base}-${i}`;
-    if (this.file) claimed.delete(this.file);
+    for (let i = 2; ; i++) {
+      try {
+        fs.closeSync(fs.openSync(note(id), "wx"));
+        break;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+        id = `${base}-${i}`;
+      }
+    }
     this.id = id;
     this.file = note(id);
-    claimed.add(this.file);
     this.history = [];
     this.reflected = 0;
     this.summary = "";
     fs.rmSync(this.stateFile, { force: true });
+  }
+
+  /** Removes this conversation's note if it is still the empty one claimed for it. */
+  release(): void {
+    try {
+      if (fs.statSync(this.file).size === 0) fs.rmSync(this.file);
+    } catch {
+      // already gone
+    }
   }
 
   /** Replaces the first `count` messages by a summary. The transcript note keeps everything. */
@@ -94,7 +109,8 @@ export class Session {
 
   append(messages: ChatMessage[], persist: boolean): void {
     this.history.push(...messages);
-    if (!fs.existsSync(this.file)) {
+    // the note is claimed empty when the conversation starts, and gets its heading with the first message
+    if (!fs.existsSync(this.file) || fs.statSync(this.file).size === 0) {
       fs.mkdirSync(path.dirname(this.file), { recursive: true });
       fs.writeFileSync(this.file, formatNote({ agent: this.agentName, conversation: this.key, started: new Date().toISOString() }, `# Session ${this.id}\n`));
     }

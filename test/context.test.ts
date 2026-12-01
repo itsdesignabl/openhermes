@@ -104,17 +104,32 @@ test("a newest turn that is over the kept slice is still the part a summary must
 test("local conversations of two agents started in the same second keep apart", () => {
   const { home, cleanup } = tempHome();
   try {
-    const main = new Session(home, "main:local", "main");
-    const work = new Session(home, "work:local", "work");
-    assert.notEqual(main.id, work.id);
-    assert.notEqual(main.file, work.file);
-    assert.match(main.id, /^\d{4}-\d\d-\d\d-\d\d-\d\d-\d\d$/, "a single conversation keeps its plain time stamp");
-    main.append([user("for main")], false);
-    work.append([user("for work")], false);
-    assert.match(fs.readFileSync(main.file, "utf8"), /agent: main[\s\S]*for main/);
-    assert.ok(!fs.readFileSync(main.file, "utf8").includes("for work"));
-    assert.match(fs.readFileSync(work.file, "utf8"), /agent: work[\s\S]*for work/);
-    assert.equal(path.basename(work.file), `${work.id}.md`);
+    const mainChat = new Session(home, "main:local", "main");
+    // the note is claimed on disk at once, so another process starting a conversation now sees it taken
+    assert.equal(fs.statSync(mainChat.file).size, 0);
+    const workChat = new Session(home, "work:local", "work");
+    assert.notEqual(mainChat.id, workChat.id);
+    assert.notEqual(mainChat.file, workChat.file);
+    assert.match(mainChat.id, /^\d{4}-\d\d-\d\d-\d\d-\d\d-\d\d$/, "a single conversation keeps its plain time stamp");
+    mainChat.append([user("for main")], true);
+    workChat.append([user("for work")], false);
+    assert.match(fs.readFileSync(mainChat.file, "utf8"), /^---\nagent: main[\s\S]*# Session [\s\S]*for main/, "the claimed note gets its heading with the first message");
+    assert.ok(!fs.readFileSync(mainChat.file, "utf8").includes("for work"));
+    assert.match(fs.readFileSync(workChat.file, "utf8"), /agent: work[\s\S]*for work/);
+    assert.equal(path.basename(workChat.file), `${workChat.id}.md`);
+
+    // a conversation that never got a message leaves no empty note
+    const unused = new Session(home, "other:local", "other");
+    const claimed = unused.file;
+    unused.reset();
+    assert.ok(!fs.existsSync(claimed) || claimed === unused.file);
+    unused.release();
+    assert.ok(!fs.existsSync(unused.file));
+
+    // a resumed conversation takes its id from its note's name
+    const resumed = new Session(home, "main:local", "main", { resume: true });
+    assert.equal(resumed.file, mainChat.file);
+    assert.equal(resumed.id, mainChat.id);
   } finally {
     cleanup();
   }

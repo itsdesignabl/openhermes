@@ -94,11 +94,15 @@ export function exec(file: string, args: string[], options: SpawnOptions & { tim
     // Set once the program has exited, so a time limit that lands while its last output is still arriving
     // does not relabel a finished command as stopped, or kill a child it left behind on purpose.
     let exited = false;
-    const add = (d: Buffer) => {
+    const add = (d: string) => {
       if (out.length < MAX_OUTPUT) out += d.toString();
     };
-    child.stdout!.on("data", add);
-    child.stderr!.on("data", add);
+    // Each stream is decoded as UTF-8 by its own decoder, so a character whose bytes arrive in two chunks
+    // stays one character instead of becoming two replacement characters.
+    const stdoutText = new StringDecoder("utf8");
+    const stderrText = new StringDecoder("utf8");
+    child.stdout!.on("data", (d: Buffer) => add(stdoutText.write(d)));
+    child.stderr!.on("data", (d: Buffer) => add(stderrText.write(d)));
     child.stdin!.on("error", () => {});
     child.stdin!.end(input ?? "");
     // Kept apart as well when asked, for a caller that reads stdout as data: a hook answers with JSON there,
@@ -142,6 +146,9 @@ export function exec(file: string, args: string[], options: SpawnOptions & { tim
     const finish = (code: number | null) => {
       if (finished) return;
       finished = true;
+      // What a decoder still holds is passed on here: the streams may be closed below before they end by themselves.
+      add(stdoutText.end());
+      add(stderrText.end());
       clearTimeout(timer);
       child.stdout!.destroy();
       child.stderr!.destroy();

@@ -72,7 +72,7 @@ In PowerShell:
 irm https://raw.githubusercontent.com/itsdesignabl/openhermes/main/install.ps1 | iex
 ```
 
-This creates `C:\Openhermes Programming Files`, downloads a private copy of Node.js into it if your computer has no Node.js 22.13 or newer, downloads the program, creates the vault, and adds the folder to your PATH so `openhermes` works in every new terminal. It needs no administrator rights and no Git. Until the first release package is published it builds the program from source, which takes a few minutes longer.
+This creates `C:\Openhermes Programming Files`, downloads a private copy of Node.js into it if your computer has no Node.js 22.13 or newer, downloads the program, creates the vault, and adds the folder to your PATH so `openhermes` works in every new terminal. It needs no administrator rights and no Git.
 
 | Later | Command |
 |---|---|
@@ -348,7 +348,6 @@ The agent cannot edit `policies.md`, anything in `secrets\` or `runtime\`, or th
 ## Known gaps
 
 - **Windows has only been exercised by the automated tests**, which run on every push. They run the installer, an update, the startup entry and the uninstaller on a Windows machine, but the terminal chat and the gateway have not been used by a person on Windows.
-- **No release has been published yet.** Until one is, the installer builds from source and `openhermes update` reports that nothing is published; run the installer again to update. Publishing is done by pushing a version tag, which runs `.github/workflows/release.yml`. That workflow has never run.
 - **There is no installer for macOS or Linux,** and no start at login on macOS. Install by hand there; `update` and the launcher work the same way.
 - **Nothing has been run against a real model, or the real Telegram, Discord or Slack services.** The agent loop is tested against a scripted stand-in, and the channels against local stand-ins for both services. `eval` measures a real model.
 - **The local model download is untested.** `model install` was written without access to GitHub or Hugging Face, so the first real run may need a fix. Pointing `provider.base_url` at Ollama or LM Studio does not depend on it.

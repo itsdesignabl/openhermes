@@ -154,7 +154,8 @@ export class GatewayHttp {
             this.approvals.set(id, (ok) => {
               mine.delete(id);
               this.approvals.delete(id);
-              resolve(ok);
+              // "always" where it was not offered counts as yes, once
+              resolve(ok === "always" && !canAlways ? true : ok);
             });
             write({ type: "approval", id, action, detail, always: canAlways });
           }),

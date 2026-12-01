@@ -69,7 +69,7 @@ class LocalBackend implements Backend {
   close() { return this.app.stop(); }
 }
 
-class RemoteBackend implements Backend {
+export class RemoteBackend implements Backend {
   root: string;
   label: string;
   constructor(private client: GatewayClient, status: { home: string; model: string }) {
@@ -81,7 +81,8 @@ class RemoteBackend implements Backend {
       { text },
       (e) => {
         if (e.type === "approval") {
-          void ask(e.action, e.detail, e.always === true).then((approved) => this.client.post("/v1/approval", { id: e.id, approved }).catch(() => {}));
+          // an older gateway does not say whether "always" would be remembered, so go by the action
+          void ask(e.action, e.detail, e.always ?? /^(command\.|mcp\.)/.test(e.action)).then((approved) => this.client.post("/v1/approval", { id: e.id, approved }).catch(() => {}));
         } else onEvent(e as UiEvent);
       },
       signal,

@@ -73,9 +73,11 @@ export class PolicyEngine {
     const value = this.valueOf(action);
     if (value === "auto") return;
     if (value === "deny") throw new PolicyDenied(action, "policy is set to deny");
-    const canAlways = !!alwaysKey && (action === "mcp.call" || !/[;&|<>`\n]|\$\(/.test(alwaysKey));
+    // judged on the key as it would be stored, without surrounding whitespace
+    const key = alwaysKey?.trim() ?? "";
+    const canAlways = key !== "" && (action === "mcp.call" || !/[;&|<>`\n]|\$\(/.test(key));
     const answer = await this.approver(action, detail, canAlways);
     if (!answer) throw new PolicyDenied(action, "the user declined");
-    if (answer === "always" && canAlways) this.onAlways(action, action === "mcp.call" ? alwaysKey! : alwaysKey!.trim());
+    if (answer === "always" && canAlways) this.onAlways(action, key);
   }
 }

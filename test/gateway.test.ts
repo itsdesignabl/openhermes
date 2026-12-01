@@ -11,7 +11,7 @@ import { Gateway } from "../src/gateway/gateway.js";
 import { Pairing } from "../src/gateway/pairing.js";
 import { heartbeatIsEmpty, loadJobs } from "../src/gateway/scheduler.js";
 import type { ChatMessage } from "../src/provider/openai.js";
-import { openBackend } from "../src/tui/backend.js";
+import { openBackend, RemoteBackend } from "../src/tui/backend.js";
 import { parseNote } from "../src/vault/frontmatter.js";
 import { ScriptedProvider, tempHome } from "./helpers.js";
 
@@ -484,13 +484,13 @@ test("control API: token required, web pages refused, turn stream with approval,
       const answer = await backend.send(
         "do the thing",
         (e) => void events.push(e.type === "tool_finished" ? `${e.type}:${e.ok}` : e.type),
-        async (action) => {
-          asked.push(action);
+        async (action, _detail, canAlways) => {
+          asked.push(`${action} ${canAlways}`);
           return true;
         },
       );
       assert.equal(answer, "All done.");
-      assert.deepEqual(asked, ["command.other"]);
+      assert.deepEqual(asked, ["command.other true"], "the stream says always can be offered");
       assert.deepEqual(events, ["delta", "message", "tool_requested", "tool_finished:true", "delta", "message"]);
       assert.ok(fs.existsSync(path.join(home.workspace, "api.txt")));
       assert.equal((await backend.policies())["command.other"], "ask");
@@ -500,6 +500,32 @@ test("control API: token required, web pages refused, turn stream with approval,
       assert.equal(app.session.history.length, 0);
     },
   );
+});
+
+test("terminal chat through the gateway: always is offered as the gateway says, or by the action from an older gateway", async () => {
+  const approvals = [
+    { type: "approval", id: "1", action: "command.other", detail: "protected", always: false },
+    { type: "approval", id: "2", action: "mcp.call", detail: "tool", always: true },
+    { type: "approval", id: "3", action: "mcp.call", detail: "older gateway" },
+    { type: "approval", id: "4", action: "memory.edit", detail: "older, not a command" },
+  ];
+  const posted: unknown[] = [];
+  const client = {
+    async turn(_body: unknown, onEvent: (e: any) => void) {
+      approvals.forEach(onEvent);
+      await new Promise((r) => setTimeout(r, 10));
+      return "done";
+    },
+    async post(p: string, body: unknown) {
+      posted.push([p, body]);
+      return {};
+    },
+  };
+  const backend = new RemoteBackend(client as any, { home: "", model: "m" });
+  const offered: Record<string, boolean> = {};
+  await backend.send("hi", () => {}, async (_action, detail, canAlways) => ((offered[detail] = canAlways), true));
+  assert.deepEqual(offered, { protected: false, tool: true, "older gateway": true, "older, not a command": false });
+  assert.equal(posted.length, 4);
 });
 
 test("the gateway refuses to listen beyond this computer unless explicitly allowed, and stops cleanly", async () => {

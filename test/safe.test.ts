@@ -142,6 +142,24 @@ test("doctor says plainly whether commands are sandboxed", async () => {
   }
 });
 
+test("doctor with a broken config still runs the checks that do not need it", async () => {
+  const { home, cleanup } = tempHome();
+  const lines: string[] = [];
+  const log = console.log;
+  console.log = (...a: unknown[]) => void lines.push(a.join(" "));
+  try {
+    setConfig(home, { provider: 5 });
+    assert.equal(await main(["doctor", "--home", home.root]), 1);
+    assert.ok(lines.some((l) => l.startsWith("FAIL  System/config.md: ")));
+    assert.ok(lines.includes("skip  model, commands and plugins: fix System/config.md first"));
+    assert.ok(lines.some((l) => l.startsWith("ok    stored keys: ")));
+    assert.ok(lines.includes("ok    home folder is writable"));
+  } finally {
+    console.log = log;
+    cleanup();
+  }
+});
+
 test("which backends let a command reach the vault", () => {
   const { home, cleanup } = tempHome();
   try {

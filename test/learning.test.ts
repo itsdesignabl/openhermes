@@ -435,6 +435,39 @@ test("cleanup refuses a merge that grows the file or throws most of it away", as
   }
 });
 
+test("a merge keeps headings and paragraphs in place and merges each list on its own", async () => {
+  const family = ["- Has a sister called Ingrid who lives in Tromsø", "- Has a son called Erik, born 2015", "- Has a son called Erik who was born in 2015"];
+  const work = ["- Works as a marine surveyor at the harbour office", "- Works at the harbour office as a marine surveyor", "- Leads the survey team on Mondays and Thursdays"];
+  const file = (f: string[], w: string[]) => ["# User", "", "## Family", ...f, "", "Never call me before 9 in the morning, and never on Sundays.", "", "## Work", ...w, ""].join("\n");
+  const original = file(family, work);
+  const config = { config: { memory: { user_max_chars: 400 } } };
+
+  // the model only removes one repeat from each list: nothing else changes
+  await withApp([{ content: `${family[0]}\n${family[1]}` }, { content: `${work[0]}\n${work[2]}` }], async ({ app, home, provider }) => {
+    fs.writeFileSync(v(home, "Memory/USER.md"), original);
+    const report = await app.learner.curate();
+    assert.match(report.actions.join("; "), /merged USER\.md/);
+    assert.equal(read(home, "Memory/USER.md"), file([family[0]!, family[1]!], [work[0]!, work[2]!]));
+    assert.equal(provider.seen.length, 2, "one request per list");
+    assert.ok(provider.seen.every((s) => !(s.messages[1] as any).content.includes("#")), "headings are never sent to be rewritten");
+  }, config);
+
+  // a list that comes back with almost nothing left is kept as it was; the other one is still merged
+  await withApp([{ content: "- Family" }, { content: `${work[0]}\n${work[2]}` }], async ({ app, home }) => {
+    fs.writeFileSync(v(home, "Memory/USER.md"), original);
+    await app.learner.curate();
+    assert.equal(read(home, "Memory/USER.md"), file(family, [work[0]!, work[2]!]));
+  }, config);
+
+  // a merge that still does not fit is not written
+  await withApp([{ content: `${family[0]}\n${family[1]}` }, { content: `${work[0]}\n${work[2]}` }], async ({ app, home }) => {
+    fs.writeFileSync(v(home, "Memory/USER.md"), original);
+    const report = await app.learner.curate();
+    assert.equal(read(home, "Memory/USER.md"), original);
+    assert.match(report.actions.join("; "), /nearly full and could not be merged automatically/);
+  }, { config: { memory: { user_max_chars: 250 } } });
+});
+
 test("when memory is full a new fact triggers one merge and is then saved", async () => {
   await withApp(
     [{ content: "- Facts zero to two, merged into one shorter entry\n- Facts three to five, merged into one shorter entry" }],

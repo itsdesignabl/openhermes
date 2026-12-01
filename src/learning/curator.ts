@@ -63,23 +63,53 @@ Reply with the list only.`;
 
 /**
  * Asks the model to merge a memory file that is close to its size limit.
- * The result is used only if it is a clean, shorter list; otherwise the file is left alone.
+ * Each run of list items is merged on its own and put back where it was, so headings, paragraphs and blank lines
+ * the user wrote stay in place and entries stay under their heading. A run is replaced only by a clean, shorter
+ * list; the file is changed only if the result is shorter and fits.
  */
 export async function consolidateMemory(provider: Provider, file: string, limit: number): Promise<string | null> {
   const original = fs.readFileSync(file, "utf8");
-  const firstItem = original.search(/^[ \t]*[-*+]\s+/m);
-  if (firstItem < 0) return null;
-  const head = original.slice(0, firstItem);
-  const list = original.slice(firstItem);
-  const result = await provider.chat([{ role: "system", content: CONSOLIDATE }, { role: "user", content: list }], []);
-  const items = result.content
-    .split("\n")
-    .map((l) => /^\s*[-*+]\s+(.+)$/.exec(l)?.[1]?.trim())
-    .filter((l): l is string => !!l && !looksLikeSecret(l));
-  if (items.length === 0) return null;
-  const next = head + items.map((i) => `- ${i}`).join("\n") + "\n";
-  // must be a real reduction, must fit, and must not have thrown most of the content away
-  if (next.length >= original.length || next.length > limit || next.length < list.length * 0.25) return null;
+  const isItem = (l: string) => /^[ \t]*[-*+]\s+/.test(l);
+  const lines = original.split("\n");
+  const out: string[] = [];
+  let merged = 0;
+  for (let i = 0; i < lines.length; ) {
+    if (!isItem(lines[i]!)) {
+      out.push(lines[i++]!);
+      continue;
+    }
+    // the run goes on through further items, the indented lines that continue an item, and blank lines between items
+    let j = i + 1;
+    for (;;) {
+      let k = j;
+      while (k < lines.length && !lines[k]!.trim()) k++;
+      if (k < lines.length && (isItem(lines[k]!) || (k === j && /^[ \t]+\S/.test(lines[k]!)))) j = k + 1;
+      else break;
+    }
+    const block = lines.slice(i, j).join("\n");
+    const count = lines.slice(i, j).filter(isItem).length;
+    i = j;
+    // a single entry has nothing to merge with
+    if (count < 2) {
+      out.push(block);
+      continue;
+    }
+    const result = await provider.chat([{ role: "system", content: CONSOLIDATE }, { role: "user", content: block }], []);
+    const items = result.content
+      .split("\n")
+      .map((l) => /^\s*[-*+]\s+(.+)$/.exec(l)?.[1]?.trim())
+      .filter((l): l is string => !!l && !looksLikeSecret(l));
+    const text = items.map((item) => `- ${item}`).join("\n");
+    // must be a real reduction and must not have thrown most of the run away; otherwise the run is kept as it was
+    if (items.length === 0 || text.length >= block.length || text.length < block.length * 0.25) {
+      out.push(block);
+      continue;
+    }
+    out.push(text);
+    merged++;
+  }
+  const next = out.join("\n");
+  if (!merged || next.length >= original.length || next.length > limit) return null;
   writeAtomic(file, next);
   return `merged ${path.basename(file)} from ${original.length} to ${next.length} characters`;
 }

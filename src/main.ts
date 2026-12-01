@@ -5,6 +5,7 @@ import { parseArgs } from "node:util";
 import { App } from "./app.js";
 import { loadConfig, loadPolicies } from "./kernel/config.js";
 import { locateHome } from "./kernel/home.js";
+import { alwaysWhat, canAlways as offersAlways, readApproval } from "./kernel/policy.js";
 import { MemoryIndex } from "./memory/index.js";
 import { findModelFile, findServerBinary, installModel, installServer } from "./model/local.js";
 import { scaffold } from "./vault/layout.js";
@@ -126,10 +127,10 @@ export async function main(argv: string[]): Promise<number> {
               return false;
             }
             const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
-            const canAlways = action.startsWith("command.");
-            const reply = (await rl.question(`Allow ${action}: ${detail}? [y/N${canAlways ? "/a = always" : ""}] `)).trim();
+            const canAlways = offersAlways(action);
+            const reply = await rl.question(`Allow ${action}: ${detail}? [y/N${canAlways ? `/a = always allow ${alwaysWhat(action)}` : ""}] `);
             rl.close();
-            return canAlways && /^a/i.test(reply) ? "always" : /^y/i.test(reply);
+            return readApproval(reply, canAlways);
           },
         );
         console.log(answer);
@@ -250,7 +251,11 @@ export async function main(argv: string[]): Promise<number> {
       if (what === "vault") {
         const src = positional ?? values.source;
         if (!src) throw new Error("Give the folder to copy: openhermes import vault <folder>");
-        const r = importVault(home, src);
+        const r = importVault(home, src, { dryRun });
+        if (dryRun) {
+          console.log(`Dry run: nothing was written. ${r.files} files would be copied to ${home.display(r.dest)}.`);
+          return 0;
+        }
         await commit(`Import notes from ${src}`);
         console.log(`Copied ${r.files} files to ${home.display(r.dest)}. The original was not changed.`);
         return 0;
@@ -267,7 +272,7 @@ export async function main(argv: string[]): Promise<number> {
         }
         return 0;
       }
-      throw new Error("Use: openhermes import openclaw | hermes [--source <folder>] [--dry-run] [--agent <name>]   or   openhermes import vault <folder>");
+      throw new Error("Use: openhermes import openclaw | hermes [--source <folder>] [--dry-run] [--agent <name>]   or   openhermes import vault <folder> [--dry-run]");
     }
 
     case "inbox": {

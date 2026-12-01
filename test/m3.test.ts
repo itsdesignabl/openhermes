@@ -8,7 +8,7 @@ import { App } from "../src/app.js";
 import { DockerBackend } from "../src/backend/docker.js";
 import { exec, stopRunningCommands } from "../src/backend/exec.js";
 import { hitTimeLimit } from "../src/backend/types.js";
-import { shellQuote } from "../src/backend/ssh.js";
+import { SshBackend, shellQuote } from "../src/backend/ssh.js";
 import { Gateway } from "../src/gateway/gateway.js";
 import { ConfigSchema } from "../src/kernel/config.js";
 import { effectiveTrust, scanText } from "../src/learning/scanner.js";
@@ -578,6 +578,40 @@ test("ssh backend: the command reaches the remote shell intact, in the work fold
   const longAgo = Date.now() - 5000;
   assert.ok(hitTimeLimit(137, longAgo, 5) && hitTimeLimit(124, longAgo, 5));
   assert.ok(!hitTimeLimit(124, Date.now(), 5) && !hitTimeLimit(1, longAgo, 5) && !hitTimeLimit(null, longAgo, 5));
+});
+
+test("ssh backend: a command that exits 255 is told apart from ssh failing to connect", { skip: process.platform === "win32" ? "the stand-in for ssh is a POSIX shell script" : false }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "oh-ssh255-"));
+  try {
+    const backend = (script: string) => {
+      const binary = path.join(dir, `ssh-${Math.random().toString(36).slice(2)}.sh`);
+      fs.writeFileSync(binary, script, { mode: 0o755 });
+      return new SshBackend(() => ConfigSchema.parse({ backend: { type: "ssh", ssh: { binary, host: "build.example", workdir: path.join(dir, "work") } } }));
+    };
+    // runs the remote string with a shell, as real ssh does
+    const reaches = backend(`#!/bin/sh\nfor last; do :; done\nexec sh -c "$last"\n`);
+    // exit(-1) gives 255: the command ran, so that is its exit code, not a connection failure
+    assert.deepEqual(await reaches.run(`echo ran; node -e "process.exit(-1)"`, 30), { code: 255, output: "ran" });
+    // stdout and stderr arrive through separate pipes, so only their presence is checked, not their order
+    const both = await reaches.run("echo fine; echo warn >&2", 30);
+    assert.equal(both.code, 0);
+    assert.deepEqual(both.output.split("\n").sort(), ["fine", "warn"]);
+    // text that looks like the marker is the command's own output, and does not change the exit code
+    assert.deepEqual(await reaches.run("echo __OH_EXIT_0; exit 4", 30), { code: 4, output: "__OH_EXIT_0" });
+    assert.deepEqual(await reaches.run("exit 3", 30), { code: 3, output: "" });
+    const killed = await reaches.run("sleep 30", 1);
+    assert.equal(killed.code, null);
+    assert.match(killed.output, /\[stopped: exceeded 1s\]$/);
+    assert.doesNotMatch(killed.output, /__OH_EXIT_/);
+    // when the marker does not arrive (cut from long output), ssh's own exit code carries the command's status
+    const cut = backend(`#!/bin/sh\nfor last; do :; done\nsh -c "$last" 2>/dev/null\n`);
+    assert.deepEqual(await cut.run("echo out; exit 2", 30), { code: 2, output: "out" });
+    // ssh itself exits 255 without running anything when it cannot connect
+    const refused = backend(`#!/bin/sh\necho "ssh: connect to host build.example port 22: Connection refused" >&2\nexit 255\n`);
+    assert.deepEqual(await refused.run("echo ran", 30), { code: null, output: "Could not reach build.example over SSH: ssh: connect to host build.example port 22: Connection refused" });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("a time limit stops the command and anything it started", { skip: process.platform === "win32" ? "uses a POSIX shell" : false }, async () => {

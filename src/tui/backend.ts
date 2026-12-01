@@ -10,7 +10,7 @@ export type UiEvent =
   | { type: "tool_finished"; name: string; ok: boolean; summary: string }
   | { type: "log"; level: string; message: string };
 
-export type Ask = (action: string, detail: string) => Promise<boolean | "always">;
+export type Ask = (action: string, detail: string, canAlways: boolean) => Promise<boolean | "always">;
 
 /** What `chat` and `ask` need from the agent, whether it runs in this process or in the gateway. */
 export interface Backend {
@@ -81,7 +81,7 @@ class RemoteBackend implements Backend {
       { text },
       (e) => {
         if (e.type === "approval") {
-          void ask(e.action, e.detail).then((approved) => this.client.post("/v1/approval", { id: e.id, approved }).catch(() => {}));
+          void ask(e.action, e.detail, e.always === true).then((approved) => this.client.post("/v1/approval", { id: e.id, approved }).catch(() => {}));
         } else onEvent(e as UiEvent);
       },
       signal,

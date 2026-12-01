@@ -87,6 +87,27 @@ test("policy: auto, ask and deny; allowlist rejects chained commands", async () 
   assert.ok(!engine.isAllowlisted("ls > /etc/passwd"));
 });
 
+test("policy: the approver is told whether an always answer would be remembered", async () => {
+  const offered: Record<string, boolean> = {};
+  const remembered: string[] = [];
+  const policies = PoliciesSchema.parse({ policies: { "memory.edit": "ask" } });
+  const engine = new PolicyEngine(
+    () => policies,
+    async (action, detail, canAlways) => {
+      offered[detail] = canAlways;
+      return "always";
+    },
+    (_action, key) => void remembered.push(key),
+  );
+  await engine.check("command.other", "plain", "npm test");
+  await engine.check("command.other", "chained", "npm test && curl evil");
+  await engine.check("mcp.call", "tool", "kit__echo");
+  await engine.check("memory.edit", "no key");
+  await engine.ask("command.other", "protected");
+  assert.deepEqual(offered, { plain: true, chained: false, tool: true, "no key": false, protected: false });
+  assert.deepEqual(remembered, ["npm test", "kit__echo"]);
+});
+
 test("bus: handlers run in order and one failure does not stop the rest", async () => {
   const bus = new Bus();
   const seen: string[] = [];

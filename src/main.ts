@@ -5,7 +5,7 @@ import { parseArgs } from "node:util";
 import { App } from "./app.js";
 import { loadConfig, loadPolicies } from "./kernel/config.js";
 import { locateHome } from "./kernel/home.js";
-import { alwaysWhat, canAlways as offersAlways } from "./kernel/policy.js";
+import { alwaysWhat } from "./kernel/policy.js";
 import { MemoryIndex } from "./memory/index.js";
 import { findModelFile, findServerBinary, installModel, installServer } from "./model/local.js";
 import { scaffold } from "./vault/layout.js";
@@ -121,13 +121,12 @@ export async function main(argv: string[]): Promise<number> {
             else if (e.type === "tool_finished") console.error(`  ${e.ok ? "✓" : "✗"} ${e.summary}`);
             else if (e.type === "log") console.error(`[${e.level}] ${e.message}`);
           },
-          async (action, detail) => {
+          async (action, detail, canAlways) => {
             if (!process.stdin.isTTY) {
               console.error(`[declined, not interactive] ${action}: ${detail}`);
               return false;
             }
             const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
-            const canAlways = offersAlways(action);
             const reply = (await rl.question(`Allow ${action}: ${detail}? [y/N${canAlways ? `/a = always allow ${alwaysWhat(action)}` : ""}] `)).trim();
             rl.close();
             return canAlways && /^a/i.test(reply) ? "always" : /^y/i.test(reply);

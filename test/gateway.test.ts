@@ -287,6 +287,28 @@ test("approvals are asked in the chat: yes proceeds, no answer in time declines"
   });
 });
 
+test("approvals for a command that names the agent's settings do not offer always, which would only allow it once", async () => {
+  const read = { calls: [{ name: "run_command", args: { command: `node -e "require('fs').readFileSync('../vault/System/policies.md')"` } }] };
+  await withGateway([read, { content: "Read it." }, read, { content: "Read it again." }], async ({ gateway, chan }) => {
+    gateway.pairing.approve(gateway.pairing.request("fake", "42", "Ada")!);
+    const first = gateway.handleInbound(dm("read the policies"));
+    await chan.until(1);
+    assert.match(chan.sent[0]!.text, /^Approval needed \(command\.other\):\n.*settings, approvals or keys/s);
+    assert.match(chan.sent[0]!.text, /Reply yes or no\.$/);
+    await gateway.handleInbound(dm("always"));
+    assert.equal(chan.sent[1]!.text, "I am waiting for your decision on the request above. Reply yes or no.", "always is not taken as an answer");
+    await gateway.handleInbound(dm("yes"));
+    await first;
+    assert.equal(chan.sent.at(-1)!.text, "Read it.");
+
+    const second = gateway.handleInbound(dm("again"));
+    await chan.until(4);
+    assert.match(chan.sent[3]!.text, /^Approval needed/, "asked again");
+    await gateway.handleInbound(dm("no"));
+    await second;
+  });
+});
+
 // The smallest tool server: one tool, "echo", over stdio.
 const ECHO_MCP = `
 const rl = require("readline").createInterface({ input: process.stdin });

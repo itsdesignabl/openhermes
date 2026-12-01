@@ -391,9 +391,9 @@ export class App {
   toolContext(agent: string, userText: string, approver: Approver | undefined, sessionId = "", sessionFile = "", turn?: TurnState): ToolContext {
     const policy = new PolicyEngine(
       () => this.policies,
-      async (action, detail) => {
+      async (action, detail, canAlways) => {
         await this.bus.emit("approval.requested", { sessionId, action, detail });
-        const approved = approver ? await approver(action, detail) : false;
+        const approved = approver ? await approver(action, detail, canAlways) : false;
         await this.bus.emit("approval.resolved", { sessionId, action, approved: !!approved });
         return approved;
       },

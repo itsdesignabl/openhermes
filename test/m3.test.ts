@@ -156,7 +156,7 @@ test("a skill whose properties cannot be read is listed with the problem instead
     await app.send("hi");
     let system = (provider.seen.at(-1)!.messages[0] as any).content as string;
     assert.match(system, /- good: Does good \(Skills\/good\/SKILL\.md\)/, "the other skills are still listed");
-    assert.match(system, /- bad: \[its properties at the top of the file cannot be read \(Nested mappings[^\n]*\); fix them before using this skill\] \(Skills\/bad\/SKILL\.md\)/);
+    assert.match(system, /- bad: \[its properties at the top of the file cannot be read \(Nested mappings[^\n]*\); fix them before using this skill\] \[not yet approved: [^\]]*\] \(Skills\/bad\/SKILL\.md\)/);
     await app.send("hi again");
     const warnings = logs.filter((l) => l.startsWith("warn: Skills/bad/SKILL.md: its properties cannot be read"));
     assert.equal(warnings.length, 1, "warned once, not on every turn");

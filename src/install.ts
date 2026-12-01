@@ -62,6 +62,19 @@ function desktopFile(name: string): string {
   return path.join(config, "autostart", `${name.toLowerCase()}.desktop`);
 }
 
+// A desktop file's Exec value is unescaped twice: first as a string (where "\\" stands for one backslash),
+// then as a command line, where a backslash inside quotes takes away the meaning of $, ` and \.
+// A literal % is written %% because %f, %u and the like are filled in by the launcher.
+function toExec(command: string): string {
+  return command.replace(/[\\$`]/g, "\\$&").replace(/\\/g, "\\\\").replace(/%/g, "%%");
+}
+
+/** Reverses toExec. */
+function fromExec(exec: string): string {
+  const unescaped = exec.replace(/\\(.)/g, (m, c: string) => ({ s: " ", n: "\n", t: "\t", r: "\r", "\\": "\\" })[c] ?? m);
+  return unescaped.replace(/\\([\\$`"])/g, "$1").replace(/%%/g, "%");
+}
+
 function requireSupported(): void {
   if (process.platform !== "win32" && process.platform !== "linux") {
     throw new Error("Starting at login is not supported on this system yet. Run `openhermes gateway start` after you log in.");
@@ -80,7 +93,7 @@ export function autostartStatus(home: Home, o: AutostartOptions = {}): Autostart
   } else {
     where = desktopFile(name);
     try {
-      command = /^Exec=(.*)$/m.exec(fs.readFileSync(where, "utf8"))?.[1] ?? "";
+      command = fromExec(/^Exec=(.*)$/m.exec(fs.readFileSync(where, "utf8"))?.[1] ?? "");
     } catch {}
   }
   return { enabled: !!command, command, where, forThisHome: command.includes(`"${home.root}"`) };
@@ -98,8 +111,7 @@ export function setAutostart(home: Home, on: boolean, o: AutostartOptions = {}):
     const file = desktopFile(name);
     if (on) {
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      const exec = autostartCommand(home, o).replace(/[\\$`]/g, "\\$&");
-      fs.writeFileSync(file, `[Desktop Entry]\nType=Application\nName=OpenHermes gateway\nComment=Starts the OpenHermes gateway when you log in\nExec=${exec}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n`);
+      fs.writeFileSync(file, `[Desktop Entry]\nType=Application\nName=OpenHermes gateway\nComment=Starts the OpenHermes gateway when you log in\nExec=${toExec(autostartCommand(home, o))}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n`);
     } else fs.rmSync(file, { force: true });
   }
   return autostartStatus(home, o);

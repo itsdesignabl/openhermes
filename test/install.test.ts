@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { autostartStatus, describeVersion, setAutostart, update, versionInfo } from "../src/install.js";
+import { Home } from "../src/kernel/home.js";
 import { extractZip, filesUnder, readZip, writeZip } from "../src/util/zip.js";
 import { launcherPath, writeLauncher } from "../src/vault/layout.js";
 import { tempHome } from "./helpers.js";
@@ -140,6 +141,30 @@ test("autostart: can be switched on, reports which home it is for, and off again
     try {
       setAutostart(home, false, o);
     } catch {}
+    if (saved === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = saved;
+    cleanup();
+  }
+});
+
+test("autostart on Linux: a home path with $, `, \\ or % is escaped in the desktop file and still recognised", { skip: process.platform !== "linux" }, () => {
+  const { outside, cleanup } = tempHome();
+  const saved = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = path.join(outside, "config");
+  const o = { name: `OpenHermesTest${process.pid}`, node: "/usr/bin/node", cli: "/opt/cli.js" };
+  try {
+    for (const name of ["$HOME", "back\\slash", "100%", "tick`s", "all $HOME \\ % ` %f"]) {
+      const home = new Home(path.join(outside, name, "oh"));
+      const on = setAutostart(home, true, o);
+      assert.equal(on.forThisHome, true, name);
+      assert.equal(on.command, `"/usr/bin/node" "/opt/cli.js" gateway start --home "${home.root}"`);
+      assert.equal(autostartStatus(new Home(path.join(outside, "oh")), o).forThisHome, false);
+    }
+    // the last entry, as the desktop-entry spec wants it: \\ for a backslash at the string level,
+    // a backslash before $, ` and \ inside quotes, and %% for a literal %
+    const exec = /^Exec=(.*)$/m.exec(fs.readFileSync(path.join(outside, "config", "autostart", `${o.name.toLowerCase()}.desktop`), "utf8"))![1];
+    assert.equal(exec, `"/usr/bin/node" "/opt/cli.js" gateway start --home "${outside}/all \\\\$HOME \\\\\\\\ %% \\\\\` %%f/oh"`);
+  } finally {
     if (saved === undefined) delete process.env.XDG_CONFIG_HOME;
     else process.env.XDG_CONFIG_HOME = saved;
     cleanup();

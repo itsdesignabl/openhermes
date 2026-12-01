@@ -151,8 +151,18 @@ test("doctor with a broken config still runs the checks that do not need it", as
     setConfig(home, { provider: 5 });
     assert.equal(await main(["doctor", "--home", home.root]), 1);
     assert.ok(lines.some((l) => l.startsWith("FAIL  System/config.md: ")));
-    assert.ok(lines.includes("skip  model, commands and plugins: fix System/config.md first"));
+    assert.ok(lines.includes("skip  model, context, commands and plugins: fix System/config.md first"));
     assert.ok(lines.some((l) => l.startsWith("ok    stored keys: ")));
+    assert.ok(lines.includes("ok    home folder is writable"));
+
+    // a valid config with broken policies: the agent cannot start, the other checks still run
+    lines.length = 0;
+    setConfig(home, { provider: { base_url: "http://127.0.0.1:9/v1" } });
+    fs.writeFileSync(v(home, "System/policies.md"), "---\npolicies: 5\n---\n");
+    assert.equal(await main(["doctor", "--home", home.root]), 1);
+    assert.ok(lines.some((l) => l.startsWith("FAIL  System/policies.md: ")));
+    assert.ok(lines.includes("FAIL  model endpoint reachable: http://127.0.0.1:9/v1"));
+    assert.ok(lines.includes("skip  context, commands and plugins: fix System/policies.md first"));
     assert.ok(lines.includes("ok    home folder is writable"));
   } finally {
     console.log = log;

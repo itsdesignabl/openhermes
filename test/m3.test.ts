@@ -538,6 +538,15 @@ test("a command that leaves a child running returns when the command itself ends
   assert.ok(Date.now() - started < 5000, "neither call waited for the leftover sleep");
 });
 
+test("a character whose bytes arrive in two pieces comes back whole, on stdout and on stderr", async () => {
+  // é is 0xC3 0xA9 in UTF-8; the pause makes the two bytes arrive as separate chunks
+  for (const stream of ["stdout", "stderr"]) {
+    const script = `process.${stream}.write(Buffer.from([0xc3])); setTimeout(() => process.${stream}.write(Buffer.from([0xa9])), 100);`;
+    const result = await exec(process.execPath, ["-e", script], { timeoutS: 30 });
+    assert.deepEqual(result, { code: 0, output: "é" }, stream);
+  }
+});
+
 /** A command whose background program writes `survived` two seconds in, unless it is stopped first. */
 function lingering(dir: string) {
   const survived = path.join(dir, "survived");

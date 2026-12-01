@@ -92,6 +92,10 @@ export function exec(file: string, args: string[], options: SpawnOptions & { tim
     };
     child.stdout!.on("data", add);
     child.stderr!.on("data", add);
+    // Each stream is decoded as UTF-8 by itself, so a character whose bytes arrive in two chunks stays one
+    // character instead of becoming two replacement characters. What a stream still holds is passed on when it ends.
+    child.stdout!.setEncoding("utf8");
+    child.stderr!.setEncoding("utf8");
     child.stdin!.on("error", () => {});
     child.stdin!.end(input ?? "");
     const timer = timeoutS

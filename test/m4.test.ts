@@ -460,6 +460,27 @@ test("slack: a rejected or missing token stops the channel with the reason", asy
   }
 });
 
+test("slack: an event that fails to be handled is dropped on its own, keeping the connection", async () => {
+  const srv = await fakeSlack();
+  const { ctx, inbound, logs, until } = slackContext(srv.url, { slack_bot_token: "xoxb-BOT", slack_app_token: "xapp-APP" });
+  const deliver = ctx.onMessage;
+  ctx.onMessage = (m) => {
+    if (m.text === "hello") throw new Error("boom");
+    deliver(m);
+  };
+  const channel = new SlackChannel(ctx);
+  try {
+    await channel.start();
+    await until(() => inbound.length === 1);
+    assert.equal(inbound[0]!.text, "lunch?", "the next event on the same connection still arrives");
+    assert.equal(srv.connections(), 1);
+    assert.ok(logs.includes("warn: Slack could not handle an event: boom"));
+  } finally {
+    await channel.stop();
+    await srv.close();
+  }
+});
+
 // ---------- Obsidian plugin ----------
 
 test("Obsidian plugin client: chat with streaming, approvals, the Inbox and history against a real gateway", async () => {

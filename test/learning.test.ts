@@ -83,7 +83,7 @@ test("what counts as executable, as a secret, and as a skill name", () => {
   ];
   for (const s of notRunnable) assert.ok(!hasExecutableSteps(s), s);
 
-  for (const s of ["my password is hunter2", "API key: abc123", "token=xyz", "sk-abcdefghijklmnopqrstuv", "-----BEGIN RSA PRIVATE KEY-----"]) assert.ok(looksLikeSecret(s), s);
+  for (const s of ["my password is hunter2", "API key: abc123", "token=xyz", "sk-abcdefghijklmnopqrstuv", "-----BEGIN RSA PRIVATE KEY-----", "-----BEGIN PGP PRIVATE KEY BLOCK-----"]) assert.ok(looksLikeSecret(s), s);
   for (const s of ["Prefers short passwords explained in talks", "Keeps the house key under the mat", "Uses token-based pricing"]) assert.ok(!looksLikeSecret(s), s);
 
   assert.equal(skillSlug("Weekly Report!"), "weekly-report");

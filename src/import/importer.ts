@@ -76,6 +76,44 @@ export function parseMemoryEntries(text: string): string[] {
     .filter((c) => c.length >= 3);
 }
 
+const PLACEHOLDER = "[left out on import: this line looked like a password or key]";
+const KEY_BEGIN = /-----BEGIN [A-Z ]*PRIVATE KEY( BLOCK)?-----/;
+const KEY_END = /-----END [A-Z ]*PRIVATE KEY( BLOCK)?-----/;
+
+/**
+ * The text with each line that looks like a password or key replaced by a placeholder, and a private key
+ * block replaced whole when its END line follows. Every file copied out of the other program goes through
+ * this, the archived originals included: a key left in an archive is as searchable, and as much part of the
+ * vault history, as one in memory. The check was written for single facts and also catches some prose
+ * ("Your secret: you love puns"), so the line is marked rather than silently dropped; the source keeps it.
+ * `removed` holds the 1-based numbers of the lines replaced.
+ */
+export function maskSecrets(text: string): { text: string; removed: number[] } {
+  const lines = text.split("\n");
+  const frontmatterEnd = lines[0] === "---" ? lines.indexOf("---", 1) : -1;
+  const out: string[] = [];
+  const removed: number[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (!looksLikeSecret(line)) {
+      out.push(line);
+      continue;
+    }
+    let last = i;
+    if (KEY_BEGIN.test(line) && !KEY_END.test(line)) {
+      const end = lines.findIndex((l, j) => j > i && KEY_END.test(l));
+      if (end > 0) last = end;
+    }
+    for (let j = i; j <= last; j++) removed.push(j + 1);
+    // The indent, quote and list marker stay, so the placeholder sits where the line was. In frontmatter it
+    // is a YAML comment, so the note's properties still parse.
+    const lead = i < frontmatterEnd ? `${/^\s*/.exec(line)![0]}# ` : /^[ \t>]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)?/.exec(line)![0];
+    out.push(lead + PLACEHOLDER);
+    i = last;
+  }
+  return { text: out.join("\n"), removed };
+}
+
 const norm = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 
 interface Merge {
@@ -139,10 +177,22 @@ export function importAgent(home: Home, config: Config, kind: SourceKind, source
   let archive = path.join(home.vault, "Imports", kind);
   for (let i = 2; fs.existsSync(archive); i++) archive = path.join(home.vault, "Imports", `${kind}-${i}`);
   const archiveRel = home.display(archive).replace(/^vault\//, "");
+  // Lines that looked like passwords or keys, by the source file they came from, for the report.
+  const secretLines = new Map<string, number[]>();
+  const mask = (text: string, file: string) => {
+    const masked = maskSecrets(text);
+    if (masked.removed.length) secretLines.set(path.relative(source, file).split(path.sep).join("/"), masked.removed);
+    return masked;
+  };
+  const clean = (file: string) => mask(readText(file), file).text;
   const keep = (file: string, as = path.basename(file)) => {
-    if (dry || fs.statSync(file).size > 1024 * 1024) return;
+    if (fs.statSync(file).size > 1024 * 1024) return;
+    const { text, removed } = mask(readText(file), file);
+    if (dry) return;
     fs.mkdirSync(path.dirname(path.join(archive, as)), { recursive: true });
-    fs.copyFileSync(file, path.join(archive, as));
+    // The original is kept as it is unless lines had to be masked in it.
+    if (removed.length) writeAtomic(path.join(archive, as), text);
+    else fs.copyFileSync(file, path.join(archive, as));
   };
 
   const agentDir = path.join(home.vault, "Agents", agent);
@@ -156,7 +206,7 @@ export function importAgent(home: Home, config: Config, kind: SourceKind, source
     if (identity) keep(identity);
     const target = path.join(agentDir, "SOUL.md");
     if (untouched(target, "Agents/main/SOUL.md")) {
-      const text = readText(soul).trim() + (identity ? `\n\n## Identity\n\n${readText(identity).replace(/^#\s+.*\n/, "").trim()}` : "") + "\n";
+      const text = clean(soul).trim() + (identity ? `\n\n## Identity\n\n${clean(identity).replace(/^#\s+.*\n/, "").trim()}` : "") + "\n";
       if (!dry) writeAtomic(target, text);
       add("done", "Personality", `SOUL.md${identity ? " and IDENTITY.md" : ""} → Agents/${agent}/SOUL.md`);
     } else add("manual", "Personality", `You have already edited Agents/${agent}/SOUL.md, so it was left alone. The imported one is in ${archiveRel}/SOUL.md.`);
@@ -175,9 +225,10 @@ export function importAgent(home: Home, config: Config, kind: SourceKind, source
   if (heartbeat) {
     keep(heartbeat);
     const target = path.join(agentDir, "HEARTBEAT.md");
-    if (heartbeatIsEmpty(readText(heartbeat))) add("skipped", "Heartbeat", "The checklist is empty.");
+    const checklist = clean(heartbeat);
+    if (heartbeatIsEmpty(checklist)) add("skipped", "Heartbeat", "The checklist is empty.");
     else if (!fs.existsSync(target) || heartbeatIsEmpty(readText(target))) {
-      if (!dry) writeAtomic(target, readText(heartbeat));
+      if (!dry) writeAtomic(target, checklist);
       add("done", "Heartbeat", `HEARTBEAT.md → Agents/${agent}/HEARTBEAT.md`);
     } else add("manual", "Heartbeat", `Your checklist already has items. The imported one is in ${archiveRel}/HEARTBEAT.md.`);
   }
@@ -214,13 +265,14 @@ export function importAgent(home: Home, config: Config, kind: SourceKind, source
     let copied = 0;
     let appended = 0;
     for (const f of files) {
-      const text = readText(path.join(dailyDir, f)).trim();
+      const text = clean(path.join(dailyDir, f)).trim();
       if (!text) continue;
       const dest = path.join(home.vault, "Memory", "Daily", f);
       if (!fs.existsSync(dest)) {
         if (!dry) writeAtomic(dest, text + "\n");
         copied++;
-      } else if (!readText(dest).includes(text)) {
+      } else if (!maskSecrets(readText(dest)).text.includes(text)) {
+        // compared as masked, so a day copied before lines were masked is not added a second time
         if (!dry) fs.appendFileSync(dest, `\n\n## Imported from ${product}\n\n${text}\n`);
         appended++;
       }
@@ -239,7 +291,7 @@ export function importAgent(home: Home, config: Config, kind: SourceKind, source
       continue;
     }
     try {
-      for (const r of importSkills(home, folder)) {
+      for (const r of importSkills(home, folder, (text, file) => mask(text, file).text)) {
         if (r.trust === "blocked") {
           blocked++;
           add("manual", `Skill ${r.name}`, `Blocked by the scanner: ${[...new Set(r.findings.filter((f) => f.severity === "block").map((f) => f.rule))].join("; ")}. The agent will not see it.`);
@@ -253,6 +305,16 @@ export function importAgent(home: Home, config: Config, kind: SourceKind, source
     add("done", "Skills", dry ? `${folders.length} would be scanned and imported for review.` : `${review} imported for review${blocked ? `, ${blocked} blocked` : ""}. The agent can read a skill under review but not run anything from it. Approve each with: openhermes skills trust <name>`);
   }
 
+  if (secretLines.size) {
+    const places = [...secretLines].flatMap(([file, lines]) => lines.map((n) => `${file}:${n}`));
+    const shown = places.slice(0, 10).join(", ") + (places.length > 10 ? ` and ${places.length - 10} more` : "");
+    add(
+      "manual",
+      "Passwords and keys",
+      `${places.length} line${places.length === 1 ? "" : "s"} that look like passwords or keys were replaced with a placeholder in the copies: ${shown}. The originals in ${source} are unchanged; put back any line that is not a secret, and store real keys with: openhermes secret set <name>`,
+    );
+  }
+
   add("skipped", "Settings, API keys and tokens", `Not imported. Set up the model and channels in System/config.md, and store keys with: openhermes secret set <name>`);
 
   if (!steps.some((s) => s.status !== "skipped")) throw new Error(`Nothing to import was found in ${source}. Is this a ${product} folder?`);
@@ -263,7 +325,7 @@ export function importAgent(home: Home, config: Config, kind: SourceKind, source
       path.join(archive, "README.md"),
       formatNote(
         { imported_from: source, imported_at: new Date().toISOString(), agent },
-        `# Import from ${product}\n\nThe original files are kept in this folder. Nothing in \`${source}\` was changed.\n\n| | Item | What happened |\n|---|---|---|\n${steps
+        `# Import from ${product}\n\nThe original files are kept in this folder, with lines that look like passwords or keys replaced by a placeholder. Nothing in \`${source}\` was changed.\n\n| | Item | What happened |\n|---|---|---|\n${steps
           .map((s) => `| ${s.status} | ${s.what} | ${s.detail.replace(/\|/g, "\\|")} |`)
           .join("\n")}\n`,
       ),

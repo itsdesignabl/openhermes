@@ -8,11 +8,12 @@ import { App } from "../src/app.js";
 import { DockerBackend } from "../src/backend/docker.js";
 import { exec, stopRunningCommands } from "../src/backend/exec.js";
 import { hitTimeLimit } from "../src/backend/types.js";
-import { shellQuote } from "../src/backend/ssh.js";
+import { SshBackend, shellQuote } from "../src/backend/ssh.js";
 import { Gateway } from "../src/gateway/gateway.js";
 import { ConfigSchema } from "../src/kernel/config.js";
 import { effectiveTrust, scanText } from "../src/learning/scanner.js";
 import { importSkills, trustSkill } from "../src/learning/skills.js";
+import { main } from "../src/main.js";
 import { parseNote } from "../src/vault/frontmatter.js";
 import { ScriptedProvider, tempHome } from "./helpers.js";
 
@@ -149,6 +150,89 @@ test("imported skills: scanned, held for review, blocked when dangerous, and tru
       assert.match((provider.seen.at(-1)!.messages[0] as any).content, /make-report: Does make-report \[not yet approved/);
     },
   );
+});
+
+const BROKEN = "---\nname: bad\ndescription: Use: this: thing\n---\n\nSteps.\n";
+
+test("a skill whose properties cannot be read is listed with the problem instead of failing every turn", async () => {
+  await withApp([], async ({ app, provider, home, logs }) => {
+    const prompt = () => (provider.seen.at(-1)!.messages[0] as any).content as string;
+    const badWarnings = () => logs.filter((l) => l.startsWith("warn: Skills/bad/SKILL.md: its properties at the top of the file cannot be read (Nested mappings")).length;
+    await app.send("hi");
+    let system = prompt();
+    assert.match(system, /- good: Does good \(Skills\/good\/SKILL\.md\)/, "the other skills are still listed");
+    assert.match(system, /- bad: \[its properties at the top of the file cannot be read \(Nested mappings[^\n]*\); fix them before using this skill\] \[not yet approved: [^\]]*\] \(Skills\/bad\/SKILL\.md\)/);
+
+    // a skill you blocked stays hidden when its properties break, but you are still told
+    assert.ok(!system.includes("Skills/hidden/"), "a blocked skill does not come back");
+    assert.equal(logs.filter((l) => /^warn: Skills\/hidden\/SKILL\.md: its properties .* cannot be read .*It is blocked, so the agent does not see it\.$/.test(l)).length, 1);
+
+    // properties of the wrong kind fall back to the folder name and no description
+    assert.match(system, /- odd: {2}\(Skills\/odd\/SKILL\.md\)/);
+    assert.match(system, /- listy: {2}\(Skills\/listy\/SKILL\.md\)/);
+    assert.ok(!system.includes("[object Object]"));
+
+    // a file that cannot be read at all is reported as such, not as bad properties
+    assert.match(system, /- unreadable: \[the file cannot be read \(EISDIR[^\n]*\)\] \[not yet approved: [^\]]*\] \(Skills\/unreadable\/SKILL\.md\)/);
+    assert.ok(logs.some((l) => l.startsWith("warn: Skills/unreadable/SKILL.md: the file cannot be read (EISDIR")));
+
+    await app.send("hi again");
+    assert.equal(badWarnings(), 1, "warned once, not on every turn");
+
+    // once the file is repaired, the skill is listed as usual
+    fs.writeFileSync(v(home, "Skills/bad/SKILL.md"), "---\nname: bad\ndescription: \"Use: this: thing\"\n---\n\nSteps.\n");
+    await app.send("and again");
+    system = prompt();
+    assert.match(system, /- bad: Use: this: thing \(Skills\/bad\/SKILL\.md\)/);
+
+    // and if it breaks again the same way, that is reported again
+    fs.writeFileSync(v(home, "Skills/bad/SKILL.md"), BROKEN);
+    await app.send("once more");
+    assert.equal(badWarnings(), 2);
+  }, {
+    setup: (home) => {
+      makeSkill(v(home, "Skills"), "good", "Steps.");
+      const put = (name: string, text: string) => {
+        fs.mkdirSync(v(home, `Skills/${name}`), { recursive: true });
+        fs.writeFileSync(v(home, `Skills/${name}/SKILL.md`), text);
+      };
+      put("bad", BROKEN);
+      put("hidden", "---\nname: hidden\ndescription: Use: this: thing\ntrust: blocked\n---\n\nSteps.\n");
+      put("odd", "---\nname: { a: 1 }\ndescription: 42\n---\n\nSteps.\n");
+      put("listy", "---\n- one\n- two\n---\n\nSteps.\n");
+      fs.mkdirSync(v(home, "Skills/unreadable/SKILL.md"), { recursive: true });
+    },
+  });
+});
+
+test("cleanup and the skills command carry on past a skill whose properties cannot be read", async () => {
+  await withApp([], async ({ app, home }) => {
+    const report = await app.learner.curate();
+    assert.ok(report.actions.some((a) => /^left Skills\/bad alone: its properties at the top of the file cannot be read \(Nested mappings/.test(a)));
+    assert.ok(report.actions.includes("archived the unused skill 'stale-self'"), "the other skills are still cleaned up");
+    assert.ok(fs.existsSync(v(home, "Skills/_archive/stale-self/SKILL.md")));
+
+    const lines: string[] = [];
+    const log = console.log;
+    console.log = (...a: unknown[]) => void lines.push(a.join(" "));
+    try {
+      assert.equal(await main(["skills", "--home", home.root]), 0);
+    } finally {
+      console.log = log;
+    }
+    const out = lines.join("\n");
+    assert.match(out, /^bad\n {2}problem: its properties at the top of the file cannot be read \(Nested mappings[^\n]*\); fix Skills\/bad\/SKILL\.md\n {2}trust: review$/m);
+    assert.match(out, /^good\n {2}Does good\n/m);
+  }, {
+    setup: (home) => {
+      makeSkill(v(home, "Skills"), "good", "Steps.");
+      fs.mkdirSync(v(home, "Skills/bad"), { recursive: true });
+      fs.writeFileSync(v(home, "Skills/bad/SKILL.md"), BROKEN);
+      const old = new Date(Date.now() - 90 * 86_400_000).toISOString();
+      fs.mkdirSync(v(home, "Skills/stale-self"), { recursive: true });
+      fs.writeFileSync(v(home, "Skills/stale-self/SKILL.md"), `---\n${JSON.stringify({ name: "stale-self", description: "d", provenance: { source: "self", created: old, updated: old } })}\n---\n\nSteps.\n`);
+    },
+  });
 });
 
 test("the agent editing an imported skill puts it back under review; it cannot bless its own change", async () => {
@@ -494,6 +578,40 @@ test("ssh backend: the command reaches the remote shell intact, in the work fold
   const longAgo = Date.now() - 5000;
   assert.ok(hitTimeLimit(137, longAgo, 5) && hitTimeLimit(124, longAgo, 5));
   assert.ok(!hitTimeLimit(124, Date.now(), 5) && !hitTimeLimit(1, longAgo, 5) && !hitTimeLimit(null, longAgo, 5));
+});
+
+test("ssh backend: a command that exits 255 is told apart from ssh failing to connect", { skip: process.platform === "win32" ? "the stand-in for ssh is a POSIX shell script" : false }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "oh-ssh255-"));
+  try {
+    const backend = (script: string) => {
+      const binary = path.join(dir, `ssh-${Math.random().toString(36).slice(2)}.sh`);
+      fs.writeFileSync(binary, script, { mode: 0o755 });
+      return new SshBackend(() => ConfigSchema.parse({ backend: { type: "ssh", ssh: { binary, host: "build.example", workdir: path.join(dir, "work") } } }));
+    };
+    // runs the remote string with a shell, as real ssh does
+    const reaches = backend(`#!/bin/sh\nfor last; do :; done\nexec sh -c "$last"\n`);
+    // exit(-1) gives 255: the command ran, so that is its exit code, not a connection failure
+    assert.deepEqual(await reaches.run(`echo ran; node -e "process.exit(-1)"`, 30), { code: 255, output: "ran" });
+    // stdout and stderr arrive through separate pipes, so only their presence is checked, not their order
+    const both = await reaches.run("echo fine; echo warn >&2", 30);
+    assert.equal(both.code, 0);
+    assert.deepEqual(both.output.split("\n").sort(), ["fine", "warn"]);
+    // text that looks like the marker is the command's own output, and does not change the exit code
+    assert.deepEqual(await reaches.run("echo __OH_EXIT_0; exit 4", 30), { code: 4, output: "__OH_EXIT_0" });
+    assert.deepEqual(await reaches.run("exit 3", 30), { code: 3, output: "" });
+    const killed = await reaches.run("sleep 30", 1);
+    assert.equal(killed.code, null);
+    assert.match(killed.output, /\[stopped: exceeded 1s\]$/);
+    assert.doesNotMatch(killed.output, /__OH_EXIT_/);
+    // when the marker does not arrive (cut from long output), ssh's own exit code carries the command's status
+    const cut = backend(`#!/bin/sh\nfor last; do :; done\nsh -c "$last" 2>/dev/null\n`);
+    assert.deepEqual(await cut.run("echo out; exit 2", 30), { code: 2, output: "out" });
+    // ssh itself exits 255 without running anything when it cannot connect
+    const refused = backend(`#!/bin/sh\necho "ssh: connect to host build.example port 22: Connection refused" >&2\nexit 255\n`);
+    assert.deepEqual(await refused.run("echo ran", 30), { code: null, output: "Could not reach build.example over SSH: ssh: connect to host build.example port 22: Connection refused" });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("a time limit stops the command and anything it started", { skip: process.platform === "win32" ? "uses a POSIX shell" : false }, async () => {

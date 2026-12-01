@@ -2,6 +2,7 @@ import { Box, Static, Text, render, useApp, useInput } from "ink";
 import { useEffect, useRef, useState } from "react";
 import { openBackend, type Backend } from "./backend.js";
 import type { Home } from "../kernel/home.js";
+import { alwaysWhat, canAlways } from "../kernel/policy.js";
 import type { UiEvent } from "./backend.js";
 
 type Item =
@@ -116,8 +117,7 @@ function Chat({ app }: { app: Backend }) {
     }
     if (pending) {
       const answer = ch.toLowerCase();
-      const canAlways = pending.action.startsWith("command.");
-      if (answer === "y" || answer === "n" || key.escape || (answer === "a" && canAlways)) {
+      if (answer === "y" || answer === "n" || key.escape || (answer === "a" && canAlways(pending.action))) {
         pending.resolve(answer === "y" ? true : answer === "a" ? "always" : false);
         push({ kind: "info", text: `${answer === "y" ? "Allowed" : answer === "a" ? "Allowed from now on" : "Declined"}: ${pending.detail}` });
         setPending(null);
@@ -148,7 +148,7 @@ function Chat({ app }: { app: Backend }) {
           <Box borderStyle="round" borderColor="yellow" paddingX={1} flexDirection="column">
             <Text color="yellow" bold>Approval needed ({pending.action})</Text>
             <Text>{pending.detail}</Text>
-            <Text dimColor>y = allow · n = decline{pending.action.startsWith("command.") ? " · a = always allow this command" : ""}</Text>
+            <Text dimColor>y = allow · n = decline{canAlways(pending.action) ? ` · a = always allow ${alwaysWhat(pending.action)}` : ""}</Text>
           </Box>
         ) : busy ? (
           <Text dimColor>working… (Esc to stop)</Text>

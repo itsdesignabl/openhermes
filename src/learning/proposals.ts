@@ -220,10 +220,35 @@ function normalized(s: string): string {
 }
 
 /**
- * Called when the agent writes a SKILL.md itself during a conversation: records where it came from.
- * A skill the user wrote by hand keeps `source: user`.
+ * SKILL.md files the agent created but could not stamp, because their properties could not be read at the time.
+ * Kept outside the vault so a later edit still counts such a skill as the agent's own and not as one the user wrote.
  */
-export function stampSkill(file: string, origin: ProposalOrigin): void {
+function unstampedFile(home: Home): string {
+  return path.join(home.data, "learning", "unstamped-skills.json");
+}
+
+/** Whether `rel` (a vault-relative SKILL.md path) is a skill the agent created but could not stamp; `mark` adds or removes it. */
+export function unstampedSkill(home: Home, rel: string, mark?: boolean): boolean {
+  const key = rel.toLowerCase();
+  let list: string[] = [];
+  try {
+    list = JSON.parse(fs.readFileSync(unstampedFile(home), "utf8")) as string[];
+  } catch {
+    // no record yet
+  }
+  const has = list.includes(key);
+  if (mark === undefined || mark === has) return has;
+  list = mark ? [...list, key] : list.filter((k) => k !== key);
+  fs.mkdirSync(path.dirname(unstampedFile(home)), { recursive: true });
+  fs.writeFileSync(unstampedFile(home), JSON.stringify(list, null, 2));
+  return has;
+}
+
+/**
+ * Called when the agent writes a SKILL.md itself during a conversation: records where it came from.
+ * `created` is true when that write made the file. A skill the user wrote by hand keeps, or gets, `source: user`.
+ */
+export function stampSkill(file: string, origin: ProposalOrigin, created: boolean): void {
   const text = fs.readFileSync(file, "utf8");
   const note = parseNote<Record<string, any>>(text);
   const now = new Date().toISOString();
@@ -232,9 +257,13 @@ export function stampSkill(file: string, origin: ProposalOrigin): void {
   if (prev?.source === "import") return;
   const hash = bodyHash(note.body);
   if (prev?.hash === hash) return;
+  // A file that was there before the agent's write but has no provenance was written by hand, usually in Obsidian.
+  // It is recorded as the user's, as skill.patch does, so the cleanup never archives it as the agent's own.
   const provenance = prev
     ? { ...prev, updated: now, updated_by: origin.agent, hash }
-    : { source: "self", agent: origin.agent, session: origin.session, approved_by: "policy", created: now, updated: now, hash };
+    : created
+      ? { source: "self", agent: origin.agent, session: origin.session, approved_by: "policy", created: now, updated: now, hash }
+      : { source: "user", updated: now, updated_by: origin.agent, hash };
   const data = { name: path.basename(path.dirname(file)), description: "", trust: "trusted", ...note.data, provenance };
   fs.writeFileSync(file, formatNote(data, note.body));
 }

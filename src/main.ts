@@ -572,7 +572,10 @@ export async function main(argv: string[]): Promise<number> {
       const sub = rest[0] ?? "status";
       if (!["on", "off", "status"].includes(sub)) throw new Error("Use: openhermes autostart on | off | status");
       const st = sub === "status" ? autostartStatus(home) : setAutostart(home, sub === "on");
-      if (!st.enabled) console.log("The gateway does not start when you log in.");
+      if (sub === "off" && st.enabled && !st.forThisHome) {
+        const other = /--home "(.*)"/.exec(st.command)?.[1] ?? st.command;
+        console.log(`The startup entry belongs to a different home folder (${other}); left as it is.`);
+      } else if (!st.enabled) console.log("The gateway does not start when you log in.");
       else if (st.forThisHome) console.log(`The gateway starts when you log in.\n  ${st.where}`);
       else console.log(`A startup entry exists, but for a different home folder:\n  ${st.command}\nRun \`openhermes autostart on\` to point it at this one.`);
       return 0;

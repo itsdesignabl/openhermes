@@ -89,6 +89,12 @@ export function autostartStatus(home: Home, o: AutostartOptions = {}): Autostart
 export function setAutostart(home: Home, on: boolean, o: AutostartOptions = {}): AutostartState {
   requireSupported();
   const name = o.name ?? "OpenHermes";
+  // There is one startup entry per user. When it starts another installation, switching this one
+  // off (or uninstalling it) must not take away that installation's start at login.
+  if (!on) {
+    const current = autostartStatus(home, o);
+    if (current.enabled && !current.forThisHome) return current;
+  }
   if (process.platform === "win32") {
     const args = on ? ["add", RUN_KEY, "/v", name, "/t", "REG_SZ", "/d", autostartCommand(home, o), "/f"] : ["delete", RUN_KEY, "/v", name, "/f"];
     const r = spawnSync("reg", args, { encoding: "utf8", windowsHide: true });

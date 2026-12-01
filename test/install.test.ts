@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { autostartStatus, describeVersion, setAutostart, update, versionInfo } from "../src/install.js";
+import { main } from "../src/main.js";
 import { extractZip, filesUnder, readZip, writeZip } from "../src/util/zip.js";
 import { launcherPath, writeLauncher } from "../src/vault/layout.js";
 import { tempHome } from "./helpers.js";
@@ -131,6 +132,11 @@ test("autostart: can be switched on, reports which home it is for, and off again
     const other = tempHome();
     try {
       assert.equal(autostartStatus(other.home, o).forThisHome, false);
+      // switching off another installation leaves this one's entry in place
+      const left = setAutostart(other.home, false, o);
+      assert.equal(left.enabled, true);
+      assert.equal(left.forThisHome, false);
+      assert.equal(autostartStatus(home, o).forThisHome, true);
     } finally {
       other.cleanup();
     }
@@ -143,5 +149,30 @@ test("autostart: can be switched on, reports which home it is for, and off again
     if (saved === undefined) delete process.env.XDG_CONFIG_HOME;
     else process.env.XDG_CONFIG_HOME = saved;
     cleanup();
+  }
+});
+
+test("autostart off from another installation leaves the entry and says so", { skip: process.platform !== "linux" }, async () => {
+  const a = tempHome();
+  const b = tempHome();
+  const saved = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = path.join(a.outside, "config");
+  const lines: string[] = [];
+  const log = console.log;
+  console.log = (...x: unknown[]) => void lines.push(x.join(" "));
+  try {
+    await main(["autostart", "on", "--home", a.home.root]);
+    assert.equal(await main(["autostart", "off", "--home", b.home.root]), 0);
+    assert.equal(lines.at(-1), `The startup entry belongs to a different home folder (${a.home.root}); left as it is.`);
+    await main(["autostart", "status", "--home", a.home.root]);
+    assert.match(lines.at(-1)!, /^The gateway starts when you log in\./);
+    await main(["autostart", "off", "--home", a.home.root]);
+    assert.equal(lines.at(-1), "The gateway does not start when you log in.");
+  } finally {
+    console.log = log;
+    if (saved === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = saved;
+    a.cleanup();
+    b.cleanup();
   }
 });

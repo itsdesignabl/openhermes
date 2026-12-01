@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { Bus } from "../src/kernel/bus.js";
 import { loadConfig, loadPolicies, PoliciesSchema } from "../src/kernel/config.js";
 import { ContainmentError } from "../src/kernel/home.js";
-import { PolicyDenied, PolicyEngine } from "../src/kernel/policy.js";
+import { PolicyDenied, PolicyEngine, readApproval } from "../src/kernel/policy.js";
 import { MemoryIndex, chunkMarkdown } from "../src/memory/index.js";
 import { OpenAIProvider } from "../src/provider/openai.js";
 import { formatNote, parseNote } from "../src/vault/frontmatter.js";
@@ -110,6 +110,16 @@ test("policy: auto, ask and deny; allowlist rejects chained commands", async () 
   assert.ok(!engine.isAllowlisted("ls; curl evil"));
   assert.ok(!engine.isAllowlisted("ls $(whoami)"));
   assert.ok(!engine.isAllowlisted("ls > /etc/passwd"));
+});
+
+test("policy: a typed answer means always only when it is exactly a or always", () => {
+  assert.equal(readApproval(" A ", true), "always");
+  assert.equal(readApproval("Always\n", true), "always");
+  assert.equal(readApproval("allow", true), false, "not always, and not a yes either");
+  assert.equal(readApproval("always please", true), false);
+  assert.equal(readApproval("a", false), false, "not offered");
+  assert.equal(readApproval("yes", true), true);
+  assert.equal(readApproval("", true), false);
 });
 
 test("bus: handlers run in order and one failure does not stop the rest", async () => {

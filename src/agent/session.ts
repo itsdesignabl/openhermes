@@ -56,6 +56,9 @@ export class Session {
     this.history = [];
     this.reflected = 0;
     this.summary = "";
+    // Nothing is saved again until the next turn is kept, so work still holding the cleared conversation
+    // (a review or summary queued before the reset) cannot write it back over a newer one under this key.
+    this.persisted = false;
     fs.rmSync(this.stateFile, { force: true });
   }
 

@@ -377,16 +377,20 @@ export async function main(argv: string[]): Promise<number> {
         }
         throw new Error("Use: openhermes skills [list] | import <folder> | scan <name> | trust <name> [--force] | block <name>");
       }
-      const { effectiveTrust } = await import("./learning/scanner.js");
+      const { effectiveTrust, readSkillNote, skillProblem } = await import("./learning/scanner.js");
       const { readUsage } = await import("./learning/curator.js");
       const { bodyHash } = await import("./learning/proposals.js");
-      const { parseNote } = await import("./vault/frontmatter.js");
       const dir = path.join(home.vault, "Skills");
       const usage = readUsage(home);
       const names = fs.existsSync(dir) ? fs.readdirSync(dir).filter((n) => !n.startsWith("_") && !n.startsWith(".") && fs.existsSync(path.join(dir, n, "SKILL.md"))) : [];
       if (!names.length) console.log("No skills yet.");
       for (const n of names.sort()) {
-        const { data, body } = parseNote<Record<string, any>>(fs.readFileSync(path.join(dir, n, "SKILL.md"), "utf8"));
+        const note = readSkillNote(path.join(dir, n, "SKILL.md"));
+        if (!note.ok) {
+          console.log(`${n}\n  problem: ${skillProblem(note)}; fix Skills/${n}/SKILL.md\n  trust: ${note.blocked ? "blocked" : "review"}\n`);
+          continue;
+        }
+        const { data, body } = note;
         const prov = data.provenance ?? {};
         const edited = prov.hash && prov.hash !== bodyHash(body) ? ", edited by hand since" : "";
         const trust = effectiveTrust(path.join(dir, n, "SKILL.md"));
@@ -396,7 +400,7 @@ export async function main(argv: string[]): Promise<number> {
             : prov.source === "import"
               ? `imported from ${prov.imported_from}${data.trust === "trusted" && trust === "review" ? " (changed since you approved it)" : ""}`
               : "written by you";
-        console.log(`${n}\n  ${data.description ?? ""}\n  ${source}; trust: ${trust}; used ${usage[n]?.uses ?? 0} time(s)\n`);
+        console.log(`${n}\n  ${typeof data.description === "string" ? data.description : ""}\n  ${source}; trust: ${trust}; used ${usage[n]?.uses ?? 0} time(s)\n`);
       }
       const archived = fs.existsSync(path.join(dir, "_archive")) ? fs.readdirSync(path.join(dir, "_archive")) : [];
       if (archived.length) console.log(`Archived (in Skills/_archive): ${archived.join(", ")}`);

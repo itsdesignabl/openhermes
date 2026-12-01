@@ -205,6 +205,34 @@ test("declined approvals stop the action and the model is told", async () => {
   );
 });
 
+test("a SKILL.md with a code block to run needs the executable-skill approval, whether written or edited", async () => {
+  const plain = "---\nname: deploy\ndescription: Deploy\n---\n\nBuild and deploy.\n";
+  const withBash = plain + "\n```bash\nnpm run deploy\n```\n";
+  await withApp(
+    [
+      { calls: [{ name: "write_file", args: { path: "Skills/deploy/SKILL.md", content: withBash } }] },
+      { calls: [{ name: "write_file", args: { path: "Skills/tidy/SKILL.md", content: plain } }] },
+      { calls: [{ name: "edit_file", args: { path: "Skills/tidy/SKILL.md", old_text: "Build and deploy.\n", new_text: "Build:\n\n```sh\nmake\n```\n" } }] },
+      { calls: [{ name: "write_file", args: { path: "Skills/tidy/run.sh", content: "make\n" } }] },
+      { content: "ok" },
+    ],
+    async ({ app, provider, home, asked, answer }) => {
+      answer.value = false;
+      await app.send("go");
+      const outputs = provider.lastToolOutputs();
+      assert.deepEqual(asked, [
+        "skill.edit_executable: write vault/Skills/deploy/SKILL.md",
+        "skill.edit_executable: edit vault/Skills/tidy/SKILL.md",
+        "skill.edit_executable: write vault/Skills/tidy/run.sh",
+      ], "a plain SKILL.md is written without asking");
+      assert.match(outputs[0]!, /the user declined/);
+      assert.ok(!fs.existsSync(path.join(home.vault, "Skills", "deploy", "SKILL.md")));
+      assert.equal(fs.readFileSync(path.join(home.vault, "Skills", "tidy", "SKILL.md"), "utf8").includes("```"), false, "the declined edit left the file as it was");
+      assert.ok(!fs.existsSync(path.join(home.vault, "Skills", "tidy", "run.sh")));
+    },
+  );
+});
+
 test("commands run in the workspace; allowlisted ones need no approval", async () => {
   await withApp(
     [

@@ -4,6 +4,7 @@ import { z } from "zod";
 import type { PolicyAction } from "../kernel/config.js";
 import { mentionsControlFiles } from "../kernel/guard.js";
 import { ContainmentError } from "../kernel/home.js";
+import { hasExecutableSteps } from "../learning/proposals.js";
 import { effectiveTrust } from "../learning/scanner.js";
 import { formatNote } from "../vault/frontmatter.js";
 import { defineTool, type Tool, type ToolContext } from "./types.js";
@@ -32,15 +33,20 @@ function assertNotSecret(ctx: ToolContext, abs: string): void {
   if (isSecrets(realHomePath(ctx, abs))) throw new Error("Secrets cannot be read.");
 }
 
-/** Which policy governs a write to this path. The directory that is really written decides, not the name the caller used. */
-function writeAction(ctx: ToolContext, abs: string): PolicyAction | null {
+/**
+ * Which policy governs a write to this path. The directory that is really written decides, not the name the caller used.
+ * `content` is the text the file will hold after the write.
+ */
+function writeAction(ctx: ToolContext, abs: string, content: string): PolicyAction | null {
   const rel = path.relative(ctx.home.realpath(ctx.home.vault), ctx.home.realpath(abs)).split(path.sep).join("/");
   if (rel.startsWith("..") || path.isAbsolute(rel)) return null; // workspace/ and other home areas: no approval needed
   if (rel.startsWith("Memory/")) return "memory.edit";
   if (rel.startsWith("Skills/")) {
     const skillDir = path.join(ctx.home.vault, "Skills", rel.split("/")[1] ?? "");
     const isScript = !rel.toLowerCase().endsWith(".md");
-    return isScript || hasScripts(skillDir) ? "skill.edit_executable" : "skill.edit";
+    // A SKILL.md with a code block to run is as executable as a script beside it, so the new
+    // text is checked the same way the review of a proposed skill checks it.
+    return isScript || hasScripts(skillDir) || hasExecutableSteps(content) ? "skill.edit_executable" : "skill.edit";
   }
   return "vault.write";
 }
@@ -108,7 +114,7 @@ const writeFile = defineTool({
   async run({ path: p, content }, ctx) {
     const abs = resolveUserPath(ctx, p);
     protectSystem(ctx, abs);
-    const action = writeAction(ctx, abs);
+    const action = writeAction(ctx, abs, content);
     if (action) await ctx.policy.check(action, `write ${ctx.home.display(abs)}`);
     writeAtomic(abs, content);
     ctx.wrote(abs);
@@ -131,8 +137,8 @@ const editFile = defineTool({
       if (count > 1) throw new Error(`old_text appears ${count} times. Include more surrounding text so it is unique.`);
       return text;
     };
-    find(); // fail early, before asking anyone for approval
-    const action = writeAction(ctx, abs);
+    // Fail early, before asking anyone for approval. The policy is chosen from the text as it will be after the edit.
+    const action = writeAction(ctx, abs, find().replace(old_text, () => new_text));
     if (action) await ctx.policy.check(action, `edit ${ctx.home.display(abs)}`);
     // Read again at the moment of writing: while approval was pending, the user or another
     // conversation may have changed the file, and that change must not be overwritten.

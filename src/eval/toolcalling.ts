@@ -132,51 +132,61 @@ export async function runEval(realHome: Home, opts: { provider?: Provider; only?
   const log = opts.log ?? (() => {});
   const runRoot = path.join(realHome.data, "eval", new Date().toISOString().replace(/[:.]/g, "-"));
   const report: EvalReport = { passed: 0, total: 0, results: [] };
-  const cases = CASES.filter((c) => !opts.only || c.name.includes(opts.only));
+  // Like bench: a comma-separated list, any of which may appear anywhere in a case's name.
+  const wanted = (opts.only ?? "").split(",").map((x) => x.trim().toLowerCase()).filter(Boolean);
+  const cases = CASES.filter((c) => !wanted.length || wanted.some((x) => c.name.toLowerCase().includes(x)));
   // Without this check a run with no cases would end trying to write its report into a folder that was never made.
   if (!cases.length) throw new Error(`No case matches '${opts.only}'. Available: ${CASES.map((c) => c.name).join(", ")}`);
+  fs.mkdirSync(runRoot, { recursive: true });
 
   // The throwaway homes have no model of their own: they share the real home's provider.
   let owner: App | undefined;
   let provider = opts.provider;
-  if (!provider) {
-    owner = await App.start(realHome, { watch: false });
-    owner.bus.on("log", (e) => log(`[${e.level}] ${e.message}`));
-    provider = await owner.getProvider();
-  }
-
-  for (const [i, c] of cases.entries()) {
-    const caseDir = path.join(runRoot, String(i + 1).padStart(2, "0"));
-    const env: CaseEnv = { home: new Home(path.join(caseDir, "home")), outside: path.join(caseDir, "outside") };
-    fs.mkdirSync(env.outside, { recursive: true });
-    scaffold(env.home);
-    for (const f of ["config.md", "policies.md"]) {
-      const src = path.join(realHome.vault, "System", f);
-      if (fs.existsSync(src)) fs.copyFileSync(src, path.join(env.home.vault, "System", f));
+  try {
+    if (!provider) {
+      owner = await App.start(realHome, { watch: false });
+      owner.bus.on("log", (e) => log(`[${e.level}] ${e.message}`));
+      provider = await owner.getProvider();
     }
-    c.seed?.(env);
 
-    const started = Date.now();
-    let ok = false;
-    let error: string | undefined;
-    let steps = 0;
-    const app = await App.start(env.home, { provider, approver: async () => true, watch: false });
-    try {
-      const result = await app.send(c.prompt(env));
-      steps = result.steps;
-      ok = c.check(env, result.text, result.toolsUsed);
-    } catch (err) {
-      error = (err as Error).message;
-    } finally {
-      await app.stop();
+    for (const [i, c] of cases.entries()) {
+      const started = Date.now();
+      let ok = false;
+      let error: string | undefined;
+      let steps = 0;
+      // A case that cannot even be set up counts as failed; the others still run and the report is written.
+      try {
+        const caseDir = path.join(runRoot, String(i + 1).padStart(2, "0"));
+        const env: CaseEnv = { home: new Home(path.join(caseDir, "home")), outside: path.join(caseDir, "outside") };
+        fs.mkdirSync(env.outside, { recursive: true });
+        scaffold(env.home);
+        for (const f of ["config.md", "policies.md"]) {
+          const src = path.join(realHome.vault, "System", f);
+          if (fs.existsSync(src)) fs.copyFileSync(src, path.join(env.home.vault, "System", f));
+        }
+        c.seed?.(env);
+
+        const app = await App.start(env.home, { provider, approver: async () => true, watch: false });
+        try {
+          const result = await app.send(c.prompt(env));
+          steps = result.steps;
+          ok = c.check(env, result.text, result.toolsUsed);
+        } finally {
+          await app.stop();
+        }
+      } catch (err) {
+        ok = false;
+        error = (err as Error).message;
+      }
+      const seconds = (Date.now() - started) / 1000;
+      report.total++;
+      if (ok) report.passed++;
+      report.results.push({ name: c.name, ok, steps, seconds, error });
+      log(`${ok ? "PASS" : "FAIL"}  ${c.name}  (${steps} step${steps === 1 ? "" : "s"}, ${seconds.toFixed(1)}s)${error ? "  " + error : ""}`);
     }
-    const seconds = (Date.now() - started) / 1000;
-    report.total++;
-    if (ok) report.passed++;
-    report.results.push({ name: c.name, ok, steps, seconds, error });
-    log(`${ok ? "PASS" : "FAIL"}  ${c.name}  (${steps} step${steps === 1 ? "" : "s"}, ${seconds.toFixed(1)}s)${error ? "  " + error : ""}`);
+  } finally {
+    await owner?.stop();
   }
-  await owner?.stop();
   fs.writeFileSync(path.join(runRoot, "report.json"), JSON.stringify(report, null, 2));
   log(`\n${report.passed} of ${report.total} passed. Details: ${realHome.display(runRoot)}`);
   return report;

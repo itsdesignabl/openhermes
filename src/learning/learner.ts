@@ -5,7 +5,7 @@ import type { Session } from "../agent/session.js";
 import { parseDuration } from "../gateway/cron.js";
 import type { ChatMessage } from "../provider/openai.js";
 import { consolidateMemory, curate, type CuratorReport } from "./curator.js";
-import { createInboxNote, findPending, inboxDir, listInbox, readInboxNote, resolveInboxItem, type InboxItem, type Resolution } from "./inbox.js";
+import { createInboxNote, fileUnderDone, findPending, inboxDir, listInbox, readInboxNote, resolveInboxItem, type InboxItem, type Resolution } from "./inbox.js";
 import { applyProposal, describe, memoryLimit, policyActionFor, ProposalError, type Proposal, type ProposalOrigin } from "./proposals.js";
 import { reflect, renderTranscript } from "./reflect.js";
 import { scanText } from "./scanner.js";
@@ -212,7 +212,11 @@ export class Learner {
   }
 
   private async finish(item: InboxItem, approve: boolean): Promise<Resolution> {
-    const res = resolveInboxItem(this.app.home, this.app.config, item, approve);
+    return this.announce(item, resolveInboxItem(this.app.home, this.app.config, item, approve));
+  }
+
+  /** Records and commits what a decision changed, and tells the listeners. */
+  private async announce(item: InboxItem, res: Resolution): Promise<Resolution> {
     res.changed.forEach((f) => this.app.recordWrite(f));
     await this.app.history.commit(`${res.outcome === "applied" ? "Approved" : res.outcome === "rejected" ? "Rejected" : "Could not apply"}: ${item.title}`).catch(() => {});
     await this.app.bus.emit("proposal.resolved", { id: item.id, title: item.title, outcome: res.outcome, message: res.message });
@@ -234,9 +238,43 @@ export class Learner {
           this.reported.set(file, item);
           continue;
         }
-        this.reported.delete(file);
-        if (/^(approved?|yes|accept(ed)?)$/.test(item.status)) await this.finish(item, true);
-        else if (/^(reject(ed)?|no|den(y|ied))$/.test(item.status)) await this.finish(item, false);
+        // Reported once per note and message, so a note that keeps failing does not fill the log.
+        const report = (level: "warn" | "error", message: string) => {
+          if (this.reported.get(file) !== message) this.log(level, message);
+          this.reported.set(file, message);
+        };
+        // Decided earlier, but the move to Inbox/Done failed: only the move is tried again, the note is not rewritten.
+        if (item.resolved && /^(applied|rejected)$/.test(item.status)) {
+          let dest: string;
+          try {
+            dest = fileUnderDone(this.app.home, file);
+          } catch (err) {
+            report("warn", `Inbox/${f} is decided but could not be moved to Inbox/Done: ${(err as Error).message}`);
+            continue;
+          }
+          this.reported.delete(file);
+          this.app.recordWrite(file);
+          this.app.recordWrite(dest);
+          await this.app.history.commit(`Filed under Done: ${item.title}`).catch(() => {});
+          continue;
+        }
+        const approve = /^(approved?|yes|accept(ed)?)$/.test(item.status) ? true : /^(reject(ed)?|no|den(y|ied))$/.test(item.status) ? false : undefined;
+        if (approve === undefined) {
+          this.reported.delete(file);
+          continue;
+        }
+        let res: Resolution;
+        try {
+          res = resolveInboxItem(this.app.home, this.app.config, item, approve);
+        } catch (err) {
+          // An unexpected error in one item must not hold up the others behind it on every scan.
+          // The item stays where it is and is tried again on the next scan.
+          report("error", `Inbox/${f} could not be applied: ${(err as Error).message}`);
+          continue;
+        }
+        if (res.unfiled) report("warn", `Inbox/${f} is decided but could not be moved to Inbox/Done: ${res.unfiled}`);
+        else this.reported.delete(file);
+        await this.announce(item, res);
       }
     });
   }

@@ -4,8 +4,8 @@ import type { Config } from "../kernel/config.js";
 import type { Home } from "../kernel/home.js";
 import type { Provider } from "../provider/openai.js";
 import { writeAtomic } from "../tools/builtin.js";
-import { parseNote } from "../vault/frontmatter.js";
 import { looksLikeSecret, memoryLimit } from "./proposals.js";
+import { readSkillNote, skillProblem } from "./scanner.js";
 
 export interface CuratorReport {
   actions: string[];
@@ -185,7 +185,13 @@ export async function curate(home: Home, config: Config, getProvider: () => Prom
       if (!entry.isDirectory() || entry.name.startsWith("_") || entry.name.startsWith(".")) continue;
       const file = path.join(skillsDir, entry.name, "SKILL.md");
       if (!fs.existsSync(file)) continue;
-      const { data } = parseNote<Record<string, any>>(fs.readFileSync(file, "utf8"));
+      const note = readSkillNote(file);
+      // one damaged skill must not stop the cleanup of the others; it is left alone and reported
+      if (!note.ok) {
+        report.actions.push(`left Skills/${entry.name} alone: ${skillProblem(note)}`);
+        continue;
+      }
+      const { data } = note;
       // only skills the agent wrote itself are ever archived; yours are left alone
       if (data.provenance?.source !== "self") continue;
       const lastTouched = Math.max(

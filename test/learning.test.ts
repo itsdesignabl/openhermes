@@ -363,6 +363,15 @@ test("review can correct or remove a remembered fact and improve an existing ski
   );
 });
 
+test("forgetting the last entry of a file without a final line break removes it", async () => {
+  await withApp([], async ({ app, home }) => {
+    fs.writeFileSync(v(home, "Memory/USER.md"), "# User\n\n- Lives in Oslo\n- Has a dog named Rex");
+    const out = await app.learner.process([{ kind: "memory.replace", target: "user", old_text: "Has a dog named Rex", new_text: "" }], { agent: "main", session: "s" });
+    assert.deepEqual([out.applied.length, out.skipped.length], [1, 0]);
+    assert.equal(read(home, "Memory/USER.md"), "# User\n\n- Lives in Oslo");
+  });
+});
+
 test("skills the agent writes in a conversation are stamped; reading a skill counts as use; unapproved and archived skills are handled", async () => {
   await withApp(
     [

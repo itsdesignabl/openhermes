@@ -160,6 +160,35 @@ test("import from Hermes Agent: its memory format and nested skill folders are u
   }
 });
 
+test("import: lines that look like passwords or keys are left out of every copied file, archive included", () => {
+  const { home, outside, cleanup } = tempHome();
+  try {
+    const src = path.join(outside, ".hermes");
+    const key = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ\n-----END OPENSSH PRIVATE KEY-----";
+    w(path.join(src, "SOUL.md"), "You are Hermes.\nThe deploy token is xoxb-abcdefghijklmnopqrstu\n");
+    w(path.join(src, "HEARTBEAT.md"), "- Check the inbox\n- Log in with password: hunter2\n");
+    w(path.join(src, "memories", "MEMORY.md"), "Deploys go out on Thursdays\n§\napi key: sk-live-ABCDEFGHIJKLMNOPQRSTUV\n");
+    w(path.join(src, "memories", "USER.md"), `Is a night owl\n§\n${key}\n§\nPrefers tea\n`);
+    w(path.join(src, "memories", "2026-02-01.md"), "# 2026-02-01\n\nPushed the fix with ghp_abcdefghijklmnopqrstuvwx today.\nThe build is green.\n");
+
+    const report = importAgent(home, loadConfig(home), "hermes", src);
+    const v = (rel: string) => fs.readFileSync(path.join(home.vault, rel), "utf8");
+    for (const [f, text] of Object.entries(snapshot(home.root))) {
+      for (const secret of ["xoxb-", "hunter2", "sk-live-", "ghp_", "PRIVATE KEY", "b3BlbnNzaC1rZXkt"]) assert.ok(!text.includes(secret), `${secret} copied into ${f}`);
+    }
+    assert.equal(v("Agents/main/SOUL.md"), "You are Hermes.\n");
+    assert.match(v("Agents/main/HEARTBEAT.md"), /- Check the inbox/);
+    assert.equal(v("Imports/hermes/MEMORY.md"), "Deploys go out on Thursdays\n§\n");
+    assert.equal(v("Imports/hermes/USER.md"), "Is a night owl\n§\n§\nPrefers tea\n");
+    assert.equal(v("Memory/Daily/2026-02-01.md"), "# 2026-02-01\n\nThe build is green.\n");
+    const step = report.steps.find((s) => s.what === "Passwords and keys")!;
+    assert.match(step.detail, /^5 lines that look like passwords or keys left out of the copied and archived files \(/);
+    for (const f of ["SOUL.md", "HEARTBEAT.md", "MEMORY.md", "USER.md", "2026-02-01.md"]) assert.ok(step.detail.includes(f), f);
+  } finally {
+    cleanup();
+  }
+});
+
 test("import vault: copies notes into Imports, leaving out settings, history and links; the import commands work end to end", async () => {
   const { home, outside, cleanup } = tempHome();
   try {

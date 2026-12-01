@@ -224,53 +224,67 @@ test("an approval that can no longer be applied stays in the Inbox with the reas
   });
 });
 
-test("forgetting text that spans two list items removes both, and one broken Inbox item does not hold up the others", async () => {
-  await withApp(
-    [],
-    async ({ app, home }) => {
-      const origin = { agent: "main", session: "s" };
-      // applied directly by a review: the remaining proposals are still applied
-      const out = await app.learner.process(
-        [
-          { kind: "memory.replace", target: "user", old_text: "Lives in Oslo\n- Has a dog", new_text: "" },
-          { kind: "memory.replace", target: "user", old_text: "tea\n- Reads", new_text: "" },
-          { kind: "memory.add", target: "user", text: "Has two cats" },
-        ],
-        origin,
-      );
-      assert.deepEqual([out.applied.length, out.skipped.length], [3, 0], out.skipped.join("; "));
-      const lines = read(home, "Memory/USER.md").split("\n");
-      assert.deepEqual(lines.filter((l) => /^\s*[-*+]/.test(l)), ["- Likes", "- Has two cats"], "a line left with only a list marker is dropped");
-      assert.ok(!lines.some((l) => /Oslo|dog|Reads/.test(l)));
-    },
-    { setup: (home) => fs.appendFileSync(v(home, "Memory/USER.md"), "- Lives in Oslo\n- Has a dog\n- Likes tea\n- Reads\n") },
-  );
+test("forgetting text that spans lines removes it where it is, and refuses to glue two entries together", async () => {
+  const forget = (old_text: string) => ({ kind: "memory.replace" as const, target: "user" as const, old_text, new_text: "" });
+  const start = "- Lives in Oslo\n- Has a dog\n- Likes tea\n- Reads\n";
+  for (const [old_text, expected] of [
+    ["Lives in Oslo\n- Has a dog", "- Likes tea\n- Reads\n"],
+    ["- Lives in Oslo\n- Has a dog\n", "- Likes tea\n- Reads\n"],
+    ["\n- Has a dog", "- Lives in Oslo\n- Likes tea\n- Reads\n"],
+    ["tea\n- Reads", "- Lives in Oslo\n- Has a dog\n- Likes\n"],
+    ["Oslo\n- Has a", null],
+  ] as const) {
+    await withApp([], async ({ app, home }) => {
+      fs.writeFileSync(v(home, "Memory/USER.md"), start);
+      const out = await app.learner.process([forget(old_text), { kind: "memory.add", target: "memory", text: "The harbour closes at six" }], { agent: "main", session: "s" });
+      assert.equal(out.applied.length, expected === null ? 1 : 2, "the other proposals of the review are still applied");
+      if (expected === null) assert.match(out.skipped[0]!, /starts and ends in the middle of entries/);
+      assert.equal(read(home, "Memory/USER.md"), expected ?? start, JSON.stringify(old_text));
+    });
+  }
+});
 
+test("one broken Inbox item does not hold up the others, and a note that could not be filed under Done is filed later", async () => {
   await withApp(
     [],
     async ({ app, home, logs }) => {
-      const origin = { agent: "main", session: "s" };
       await app.learner.process(
         [
           { kind: "memory.replace", target: "user", old_text: "Lives in Oslo\n- Has a dog", new_text: "" },
           { kind: "memory.add", target: "user", text: "Has two cats" },
           { kind: "memory.add", target: "user", text: "Plays chess" },
         ],
-        origin,
+        { agent: "main", session: "s" },
       );
       const [forget, cats, chess] = app.learner.pending();
-      // the user decides in Obsidian; one note cannot be filed under Done because something is in the way
+      // the user decides in Obsidian; two notes cannot be filed under Done because something is in the way
       for (const [item, status] of [[forget!, "approved"], [cats!, "approved"], [chess!, "rejected"]] as const) {
         fs.writeFileSync(item.file, fs.readFileSync(item.file, "utf8").replace("status: pending", `status: ${status}`));
       }
-      fs.mkdirSync(path.join(v(home, "Inbox/Done"), path.basename(chess!.file), "blocked"), { recursive: true });
+      const blocker = (item: typeof cats) => path.join(v(home, "Inbox/Done"), path.basename(item!.file), "blocked");
+      for (const item of [cats, chess]) fs.mkdirSync(blocker(item), { recursive: true });
       await app.learner.scanInbox();
+      const notes = [cats, chess].map((i) => fs.readFileSync(i!.file, "utf8"));
       await app.learner.scanInbox();
+      assert.deepEqual([cats, chess].map((i) => fs.readFileSync(i!.file, "utf8")), notes, "a decided note is not rewritten on every scan");
+
       const user = read(home, "Memory/USER.md");
-      assert.ok(!/Oslo|dog/.test(user) && /- Likes tea/.test(user) && /- Has two cats/.test(user));
-      assert.ok(!fs.existsSync(forget!.file) && !fs.existsSync(cats!.file), "the other approvals are applied and filed");
-      assert.ok(fs.existsSync(chess!.file), "the item that failed stays in the Inbox");
-      assert.equal(logs.filter((l) => l.startsWith("error: ") && l.includes(path.basename(chess!.file))).length, 1, "the error is reported once");
+      assert.ok(!/Oslo|dog/.test(user) && /- Likes tea/.test(user) && user.match(/- Has two cats/g)?.length === 1);
+      assert.ok(!fs.existsSync(forget!.file), "the other approval is applied and filed");
+      assert.match(notes[0]!, /status: applied/);
+      assert.match(notes[1]!, /status: rejected/);
+      assert.ok((await app.history.log(20)).some((e) => e.message.startsWith("Approved: Remember (user): Has two cats")), "what was changed is committed");
+      for (const item of [cats, chess]) {
+        assert.equal(logs.filter((l) => l.includes(`Inbox/${path.basename(item!.file)} is decided but could not be moved`)).length, 1, "reported once");
+      }
+
+      // once nothing is in the way, the notes are filed and nothing is applied twice
+      for (const item of [cats, chess]) fs.rmSync(path.dirname(blocker(item)), { recursive: true });
+      await app.learner.scanInbox();
+      assert.ok(!fs.existsSync(cats!.file) && !fs.existsSync(chess!.file));
+      assert.match(read(home, `Inbox/Done/${path.basename(cats!.file)}`), /status: applied/);
+      assert.equal(read(home, "Memory/USER.md"), user);
+      assert.ok(!read(home, "Memory/USER.md").includes("chess"));
     },
     { policies: { "memory.edit": "ask" }, setup: (home) => fs.appendFileSync(v(home, "Memory/USER.md"), "- Lives in Oslo\n- Has a dog\n- Likes tea\n") },
   );

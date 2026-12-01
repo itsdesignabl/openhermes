@@ -1,5 +1,3 @@
-import { isContextOverflow } from "../agent/budget.js";
-
 export interface ToolCall {
   id: string;
   name: string;
@@ -41,9 +39,19 @@ export interface OpenAIProviderOptions {
   timeoutMs?: number;
 }
 
+/** Whether an error from the model endpoint says the prompt did not fit. */
+export function isContextOverflow(err: unknown): boolean {
+  const text = String((err as Error)?.message ?? err).toLowerCase();
+  return /context (size|length|window)|n_ctx|too many tokens|maximum context|exceeds? (the )?(model's )?(maximum |available )?context|(prompt|input) is too long|context_length_exceeded|max_new_tokens`? must be <=/.test(text);
+}
+
 /** Client for any OpenAI-compatible chat endpoint: llama.cpp, Ollama, LM Studio, or a cloud provider. */
 export class OpenAIProvider implements Provider {
   private usageOption = true;
+  /** A request with the usage option has succeeded, so a later 400 is about something else. */
+  private optionAccepted = false;
+  /** Retries without the option that failed too. Past two, a 400 is not sent again. */
+  private plainRetriesFailed = 0;
   constructor(private opts: OpenAIProviderOptions) {}
 
   async chat(messages: ChatMessage[], tools: ToolSpec[], onDelta?: (text: string) => void, signal?: AbortSignal): Promise<ChatResult> {
@@ -72,18 +80,26 @@ export class OpenAIProvider implements Provider {
     let res = await post(body);
     if ((res.status === 400 || res.status === 422) && this.usageOption) {
       // perhaps an endpoint that rejects the usage option: try once more without it
-      const text = await res.text().catch(() => "");
+      const text = await res.text().catch(() => null);
+      const fail = (status: number, detail: string) => new Error(`Model endpoint returned ${status}: ${detail.slice(0, 500)}`);
+      // An unreadable answer says nothing about the option, so the request is not sent again.
+      if (text === null) throw fail(res.status, "");
+      const namesOption = /stream_options/i.test(text);
       // llama.cpp and others also answer 400 when the prompt is too long. Sending it again
       // without the option would fail the same way, so the error goes to the caller, which
-      // knows how to make room.
-      if (isContextOverflow(text) && !/stream_options/i.test(text)) throw new Error(`Model endpoint returned ${res.status}: ${text.slice(0, 500)}`);
+      // knows how to make room. Once the option has worked, or retries without it failed
+      // twice, a 400 is about the request itself: sending each one twice would only double it.
+      if (!namesOption && (isContextOverflow(text) || this.optionAccepted || this.plainRetriesFailed >= 2)) throw fail(res.status, text);
       const { stream_options, ...plain } = body as Record<string, unknown>;
       res = await post(plain);
       // Only then is the option what was refused. After any other error token counts stay on,
       // since without them context calibration stops learning and turn metrics become estimates.
-      if (res.ok || /stream_options/i.test(text)) this.usageOption = false;
-      if (!res.ok) throw new Error(`Model endpoint returned ${res.status}: ${(await res.text().catch(() => text)).slice(0, 500)}`);
-    }
+      if (res.ok || namesOption) this.usageOption = false;
+      if (!res.ok) {
+        this.plainRetriesFailed++;
+        throw fail(res.status, await res.text().catch(() => text));
+      }
+    } else if (res.ok && this.usageOption) this.optionAccepted = true;
     if (!res.ok || !res.body) {
       const text = await res.text().catch(() => "");
       throw new Error(`Model endpoint returned ${res.status}: ${text.slice(0, 500)}`);

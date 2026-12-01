@@ -53,13 +53,19 @@ test("model client: reads token counts from the stream, and copes with an endpoi
 
 test("model client: a prompt that is too long is not sent twice, and token counts stay on", async () => {
   const bodies: any[] = [];
-  let reply: "overflow" | "bad" | "ok" = "overflow";
+  let reply: "overflow" | "bad" | "broken" | "ok" = "overflow";
   const server = http.createServer((req, res) => {
     let raw = "";
     req.on("data", (d) => (raw += d));
     req.on("end", () => {
       const body = JSON.parse(raw);
       bodies.push(body);
+      if (reply === "broken") {
+        // an answer cut off before its body could be read
+        res.writeHead(400, { "content-type": "application/json", "content-length": "100" });
+        res.write("{");
+        return void setTimeout(() => res.destroy(), 20);
+      }
       if (reply !== "ok") {
         res.writeHead(400, { "content-type": "application/json" });
         const message = reply === "overflow" ? "the request exceeds the available context size, try increasing it" : "invalid message role";
@@ -80,13 +86,32 @@ test("model client: a prompt that is too long is not sent twice, and token count
 
     // an error that is neither: retried once without the option, which fails too, so the option stays
     reply = "bad";
-    await assert.rejects(provider.chat([{ role: "user", content: "x" }], []), /400: .*invalid message role/);
-    assert.deepEqual(bodies.slice(1).map((x) => !!x.stream_options), [true, false]);
+    const sent = async () => {
+      const before = bodies.length;
+      await assert.rejects(provider.chat([{ role: "user", content: "x" }], []), /400: .*invalid message role/);
+      return bodies.slice(before).map((x) => !!x.stream_options);
+    };
+    assert.deepEqual(await sent(), [true, false]);
+    assert.deepEqual(await sent(), [true, false]);
+    assert.deepEqual(await sent(), [true], "after two failed retries a request that is refused is no longer sent twice");
+
+    reply = "broken";
+    const before = bodies.length;
+    await assert.rejects(provider.chat([{ role: "user", content: "x" }], []), /Model endpoint returned 400/);
+    assert.equal(bodies.length - before, 1, "an unreadable answer is not a reason to send it again");
 
     reply = "ok";
     const after = await provider.chat([{ role: "user", content: "x" }], []);
     assert.deepEqual(bodies.at(-1).stream_options, { include_usage: true });
     assert.deepEqual(after.usage, { promptTokens: 120, completionTokens: 7 });
+
+    // once the option has worked, a 400 is about the request itself and is sent once
+    const fresh = new OpenAIProvider({ baseUrl, model: "m" });
+    await fresh.chat([{ role: "user", content: "x" }], []);
+    reply = "bad";
+    const n = bodies.length;
+    await assert.rejects(fresh.chat([{ role: "user", content: "x" }], []), /invalid message role/);
+    assert.equal(bodies.length - n, 1);
   } finally {
     await new Promise<void>((r) => (server.closeAllConnections(), server.close(() => r())));
   }

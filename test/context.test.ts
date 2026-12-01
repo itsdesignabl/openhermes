@@ -107,8 +107,14 @@ test("overflow errors from different model servers are recognised", () => {
     "Model endpoint returned 400: This model's maximum context length is 8192 tokens",
     "error: context_length_exceeded",
     "prompt is too long: 9000 tokens > n_ctx",
+    "Model endpoint returned 400: Input is too long for requested model.",
+    "Model endpoint returned 400: too many tokens in the prompt",
+    "Model endpoint returned 400: This request exceeds the model's maximum context of 4096 tokens",
+    "Model endpoint returned 422: Input validation error: `inputs` tokens + `max_new_tokens` must be <= 4096. Given: 4000 `inputs` tokens and 512 `max_new_tokens`",
+    "Model endpoint returned 400: the prompt does not fit the context window",
+    "Model endpoint returned 400: requested context length 9000 is larger than 8192",
   ]) assert.ok(isContextOverflow(new Error(m)), m);
-  for (const m of ["Model endpoint returned 401: bad key", "fetch failed", "Model endpoint returned 500: out of memory"]) assert.ok(!isContextOverflow(new Error(m)), m);
+  for (const m of ["Model endpoint returned 401: bad key", "fetch failed", "Model endpoint returned 500: out of memory", "Model endpoint returned 400: invalid message role", "Model endpoint returned 400: unknown field stream_options"]) assert.ok(!isContextOverflow(new Error(m)), m);
 });
 
 test("calibration moves towards what the endpoint measures, ignores tiny samples, and survives a restart", () => {

@@ -134,8 +134,21 @@ export function applyProposal(home: Home, config: Config, p: Proposal, origin: P
       if (p.new_text.trim()) next = current.replace(p.old_text, () => p.new_text.replace(/\s+/g, " ").trim());
       else {
         // removing: drop the whole list item when the text is all there is on its line
-        const line = current.split("\n").find((l) => l.includes(p.old_text))!;
-        next = line.replace(/^\s*[-*+]\s*/, "").trim() === p.old_text.trim() ? current.replace(line + "\n", "") : current.replace(p.old_text, "");
+        const line = current.split("\n").find((l) => l.includes(p.old_text));
+        if (line !== undefined) {
+          next = line.replace(/^\s*[-*+]\s*/, "").trim() === p.old_text.trim() ? current.replace(line + "\n", "") : current.replace(p.old_text, "");
+        } else {
+          // The text spans lines (for example two list items), so no single line holds it. Remove it where it is,
+          // and drop the line it leaves behind when nothing but a list marker is left on it.
+          const at = current.indexOf(p.old_text);
+          const start = current.lastIndexOf("\n", at - 1) + 1;
+          // when the text ends with a line break, the line it ends on is the last one it touches
+          const end = p.old_text.endsWith("\n") ? at + p.old_text.length - 1 : current.indexOf("\n", at + p.old_text.length);
+          const left = current.slice(start, at) + current.slice(at + p.old_text.length, end === -1 ? undefined : end);
+          next = /^\s*([-*+]\s*)?$/.test(left)
+            ? current.slice(0, start) + (end === -1 ? "" : current.slice(end + 1))
+            : current.slice(0, start) + left + (end === -1 ? "" : current.slice(end));
+        }
       }
       if (next.length > memoryLimit(config, p.target)) throw new ProposalError("memory is full");
       writeAtomic(file, next);

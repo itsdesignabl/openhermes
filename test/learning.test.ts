@@ -224,6 +224,58 @@ test("an approval that can no longer be applied stays in the Inbox with the reas
   });
 });
 
+test("forgetting text that spans two list items removes both, and one broken Inbox item does not hold up the others", async () => {
+  await withApp(
+    [],
+    async ({ app, home }) => {
+      const origin = { agent: "main", session: "s" };
+      // applied directly by a review: the remaining proposals are still applied
+      const out = await app.learner.process(
+        [
+          { kind: "memory.replace", target: "user", old_text: "Lives in Oslo\n- Has a dog", new_text: "" },
+          { kind: "memory.replace", target: "user", old_text: "tea\n- Reads", new_text: "" },
+          { kind: "memory.add", target: "user", text: "Has two cats" },
+        ],
+        origin,
+      );
+      assert.deepEqual([out.applied.length, out.skipped.length], [3, 0], out.skipped.join("; "));
+      const lines = read(home, "Memory/USER.md").split("\n");
+      assert.deepEqual(lines.filter((l) => /^\s*[-*+]/.test(l)), ["- Likes", "- Has two cats"], "a line left with only a list marker is dropped");
+      assert.ok(!lines.some((l) => /Oslo|dog|Reads/.test(l)));
+    },
+    { setup: (home) => fs.appendFileSync(v(home, "Memory/USER.md"), "- Lives in Oslo\n- Has a dog\n- Likes tea\n- Reads\n") },
+  );
+
+  await withApp(
+    [],
+    async ({ app, home, logs }) => {
+      const origin = { agent: "main", session: "s" };
+      await app.learner.process(
+        [
+          { kind: "memory.replace", target: "user", old_text: "Lives in Oslo\n- Has a dog", new_text: "" },
+          { kind: "memory.add", target: "user", text: "Has two cats" },
+          { kind: "memory.add", target: "user", text: "Plays chess" },
+        ],
+        origin,
+      );
+      const [forget, cats, chess] = app.learner.pending();
+      // the user decides in Obsidian; one note cannot be filed under Done because something is in the way
+      for (const [item, status] of [[forget!, "approved"], [cats!, "approved"], [chess!, "rejected"]] as const) {
+        fs.writeFileSync(item.file, fs.readFileSync(item.file, "utf8").replace("status: pending", `status: ${status}`));
+      }
+      fs.mkdirSync(path.join(v(home, "Inbox/Done"), path.basename(chess!.file), "blocked"), { recursive: true });
+      await app.learner.scanInbox();
+      await app.learner.scanInbox();
+      const user = read(home, "Memory/USER.md");
+      assert.ok(!/Oslo|dog/.test(user) && /- Likes tea/.test(user) && /- Has two cats/.test(user));
+      assert.ok(!fs.existsSync(forget!.file) && !fs.existsSync(cats!.file), "the other approvals are applied and filed");
+      assert.ok(fs.existsSync(chess!.file), "the item that failed stays in the Inbox");
+      assert.equal(logs.filter((l) => l.startsWith("error: ") && l.includes(path.basename(chess!.file))).length, 1, "the error is reported once");
+    },
+    { policies: { "memory.edit": "ask" }, setup: (home) => fs.appendFileSync(v(home, "Memory/USER.md"), "- Lives in Oslo\n- Has a dog\n- Likes tea\n") },
+  );
+});
+
 test("policies decide what a review may do: ask sends memory to the Inbox, deny drops it", async () => {
   const facts = [
     { kind: "memory.add" as const, target: "user" as const, text: "Has two cats" },

@@ -233,9 +233,17 @@ export class Learner {
           this.reported.set(file, item);
           continue;
         }
-        this.reported.delete(file);
-        if (/^(approved?|yes|accept(ed)?)$/.test(item.status)) await this.finish(item, true);
-        else if (/^(reject(ed)?|no|den(y|ied))$/.test(item.status)) await this.finish(item, false);
+        try {
+          if (/^(approved?|yes|accept(ed)?)$/.test(item.status)) await this.finish(item, true);
+          else if (/^(reject(ed)?|no|den(y|ied))$/.test(item.status)) await this.finish(item, false);
+          this.reported.delete(file);
+        } catch (err) {
+          // An unexpected error in one item must not hold up the others behind it on every scan.
+          // The item stays where it is and is tried again on the next scan; the error is reported once.
+          const message = `Inbox/${f} could not be applied: ${(err as Error).message}`;
+          if (this.reported.get(file) !== message) this.log("error", message);
+          this.reported.set(file, message);
+        }
       }
     });
   }

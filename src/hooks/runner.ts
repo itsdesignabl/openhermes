@@ -56,6 +56,7 @@ export class HookRunner {
       match: h.match,
       label: h.command.join(" "),
       fn: async (event, payload) => {
+        const label = h.command.join(" ");
         const result = await exec(h.command[0]!, h.command.slice(1), {
           cwd: this.home.runtime,
           timeoutS: h.timeout_s,
@@ -63,10 +64,24 @@ export class HookRunner {
           env: { ...process.env, OPENHERMES_HOME: this.home.root },
           separate: true,
         });
-        // stdout carries the answer; stderr is for people, so it goes to the log instead of spoiling the JSON
-        for (const line of result.stderr?.split("\n") ?? []) if (line.trim()) this.log("info", `hook '${h.command.join(" ")}': ${line.trimEnd()}`);
-        if (result.code !== 0) throw new Error(result.code === null ? result.output.split("\n").at(-1) || "it did not finish" : `it exited with code ${result.code}: ${result.output.slice(-300)}`);
+        // stdout carries the answer; stderr is for people, so it never spoils the JSON
         const out = (result.stdout ?? "").trim();
+        const err = (result.stderr ?? "").trim();
+        // stderr usually says why it failed, so it goes into the failure message, which is logged, and not in the log twice
+        if (result.code !== null && result.code !== 0) throw new Error(`it exited with code ${result.code}` + (err ? `: ${err.slice(-300)}` : out ? `; stdout: ${out.slice(-300)}` : ""));
+        // Hooks used to have stdout and stderr read together, so a guard may still give its answer on stderr.
+        // A before-hook's answer found there is obeyed, with a warning, so that guard keeps blocking.
+        if (!out && result.code === 0 && event.endsWith(".before")) {
+          const answer = parseObject(err);
+          if (answer && "decision" in answer) {
+            this.log("warn", `hook '${label}' answered on stderr; it was obeyed, but a hook must answer on stdout`);
+            return answer as HookResult;
+          }
+        }
+        const { lines, cut } = forLog(err);
+        if (cut) this.log("info", `hook '${label}': only the last ${lines.length} lines of what it wrote to stderr are logged`);
+        for (const line of lines) this.log("info", `hook '${label}': ${line}`);
+        if (result.code !== 0) throw new Error(result.output.split("\n").at(-1) || "it did not finish");
         if (!out) return;
         let parsed: unknown;
         try {
@@ -106,6 +121,35 @@ export class HookRunner {
     }
     return merged;
   }
+}
+
+/** The JSON object in text, or null when text is not one. */
+function parseObject(text: string): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * What of a hook's stderr is logged: its last 20 lines, and at most 2,000 characters of them. A hook runs on
+ * every call and its stderr may echo tool output or secrets, so the log does not get all of it each time.
+ */
+function forLog(stderr: string): { lines: string[]; cut: boolean } {
+  const all = stderr.split("\n").map((l) => l.trimEnd()).filter((l) => l.trim());
+  const lines: string[] = [];
+  let room = 2000;
+  for (const line of all.slice(-20).reverse()) {
+    if (line.length > room) {
+      if (room > 0) lines.unshift(line.slice(-room));
+      break;
+    }
+    lines.unshift(line);
+    room -= line.length;
+  }
+  return { lines, cut: lines.length < all.length || lines[0] !== all[all.length - lines.length] };
 }
 
 function definedOnly(o: HookResult): Record<string, unknown> {

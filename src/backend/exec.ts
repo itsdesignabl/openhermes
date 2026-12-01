@@ -1,5 +1,6 @@
 import { spawn, spawnSync, type ChildProcess, type SpawnOptions } from "node:child_process";
 import os from "node:os";
+import { StringDecoder } from "node:string_decoder";
 import { MAX_OUTPUT, type RunResult } from "./types.js";
 
 /**
@@ -102,11 +103,13 @@ export function exec(file: string, args: string[], options: SpawnOptions & { tim
     child.stdin!.end(input ?? "");
     // Kept apart as well when asked, for a caller that reads stdout as data: a hook answers with JSON there,
     // and a warning it writes to stderr must not spoil that answer.
+    // Each is decoded by its own decoder, so a character whose bytes arrive in two chunks stays whole.
     const streams = { stdout: "", stderr: "" };
+    const decoders = { stdout: new StringDecoder("utf8"), stderr: new StringDecoder("utf8") };
     if (separate) {
       for (const name of ["stdout", "stderr"] as const) {
-        child[name]!.on("data", (d: Buffer | string) => {
-          if (streams[name].length < MAX_OUTPUT) streams[name] += d.toString();
+        child[name]!.on("data", (d: Buffer) => {
+          if (streams[name].length < MAX_OUTPUT) streams[name] += decoders[name].write(d);
         });
       }
     }
@@ -142,7 +145,7 @@ export function exec(file: string, args: string[], options: SpawnOptions & { tim
       clearTimeout(timer);
       child.stdout!.destroy();
       child.stderr!.destroy();
-      resolve({ code: stopReason ? null : code, output: out.trim() + (stopReason ? `\n[stopped: ${stopReason}]` : ""), ...(separate ? streams : {}) });
+      resolve({ code: stopReason ? null : code, output: out.trim() + (stopReason ? `\n[stopped: ${stopReason}]` : ""), ...(separate ? { stdout: streams.stdout + decoders.stdout.end(), stderr: streams.stderr + decoders.stderr.end() } : {}) });
     };
     child.on("close", (code) => finish(code));
     // give output that is already in the pipe a moment to arrive

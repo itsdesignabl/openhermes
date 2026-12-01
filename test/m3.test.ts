@@ -746,6 +746,38 @@ test("hooks: the answer is read from stdout, and what a hook writes to stderr go
   );
 });
 
+test("hooks: an older guard that answers on stderr still blocks; stderr is logged in part, and a failure says it once", async () => {
+  await withApp(
+    [{ calls: [call("list_files", { path: "." }), call("read_file", { path: "Memory/MEMORY.md" }), cmd("node -p 1")] }, { content: "done" }],
+    async ({ app, provider, logs }) => {
+      await app.send("go");
+      const out = provider.lastToolOutputs();
+      assert.equal(out[0], "Error: Blocked by a hook: old style", "a deny written to stderr is still obeyed");
+      assert.ok(logs.includes("warn: hook 'node hooks/old.js' answered on stderr; it was obeyed, but a hook must answer on stdout"));
+      assert.equal(out[1], "Error: Blocked by a hook: hook 'node hooks/crash.js' failed: it exited with code 3: boom");
+      assert.equal(logs.filter((l) => /boom/.test(l)).length, 1, "the failure's stderr is logged once, in the failure");
+      const noisy = logs.filter((l) => l.startsWith("info: hook 'node hooks/noisy.js': "));
+      assert.equal(noisy[0], "info: hook 'node hooks/noisy.js': only the last 3 lines of what it wrote to stderr are logged");
+      assert.deepEqual(noisy.slice(1), ["line 48", "line 49", "x".repeat(1986)].map((l) => `info: hook 'node hooks/noisy.js': ${l}`));
+      assert.equal(noisy.slice(1).join("").length - 3 * "info: hook 'node hooks/noisy.js': ".length, 2000);
+    },
+    {
+      setup: (home) => {
+        const hooks = [
+          { event: "tool.before", match: "list_files", command: hookScript(home, "old.js", `console.error(JSON.stringify({ decision: "deny", reason: "old style" }));`) },
+          { event: "tool.before", match: "read_file", command: hookScript(home, "crash.js", `console.error("boom"); process.exit(3);`) },
+          {
+            event: "tool.after",
+            match: "run_command",
+            command: hookScript(home, "noisy.js", `for (let i = 1; i <= 49; i++) console.error("line " + i); console.error("x".repeat(1986));`),
+          },
+        ];
+        fs.writeFileSync(path.join(home.vault, "System", "config.md"), `---\n${JSON.stringify({ learning: { enabled: false }, hooks })}\n---\n`);
+      },
+    },
+  );
+});
+
 const NODE_PLUGIN = `
 const rl = require("readline").createInterface({ input: process.stdin });
 const send = (m) => process.stdout.write(JSON.stringify(m) + "\\n");

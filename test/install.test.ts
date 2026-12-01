@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { autostartStatus, describeVersion, setAutostart, update, versionInfo } from "../src/install.js";
+import { Home } from "../src/kernel/home.js";
 import { main } from "../src/main.js";
 import { extractZip, filesUnder, readZip, writeZip } from "../src/util/zip.js";
 import { launcherPath, writeLauncher } from "../src/vault/layout.js";
@@ -163,7 +164,7 @@ test("autostart off from another installation leaves the entry and says so", { s
   try {
     await main(["autostart", "on", "--home", a.home.root]);
     assert.equal(await main(["autostart", "off", "--home", b.home.root]), 0);
-    assert.equal(lines.at(-1), `The startup entry belongs to a different home folder (${a.home.root}); left as it is.`);
+    assert.equal(lines.at(-1), `The startup entry belongs to a different home folder (${a.home.root}); left as it is. To remove it, run \`openhermes autostart off --home "${a.home.root}"\`.`);
     await main(["autostart", "status", "--home", a.home.root]);
     assert.match(lines.at(-1)!, /^The gateway starts when you log in\./);
     await main(["autostart", "off", "--home", a.home.root]);
@@ -174,5 +175,46 @@ test("autostart off from another installation leaves the entry and says so", { s
     else process.env.XDG_CONFIG_HOME = saved;
     a.cleanup();
     b.cleanup();
+  }
+});
+
+test("autostart off: an entry is this home's however the path is spelled, and a deleted home's entry is removed", { skip: process.platform !== "linux" }, async () => {
+  const { outside, cleanup } = tempHome();
+  const saved = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = path.join(outside, "config");
+  const o = { name: `OpenHermesTest${process.pid}` };
+  const lines: string[] = [];
+  const log = console.log;
+  console.log = (...x: unknown[]) => void lines.push(x.join(" "));
+  try {
+    // a $ in the path is escaped in the desktop file; off must still see the entry as its own
+    const dollar = new Home(path.join(outside, "a$HOME", "oh"));
+    fs.mkdirSync(dollar.runtime, { recursive: true });
+    const on = setAutostart(dollar, true, o);
+    assert.equal(on.forThisHome, true);
+    assert.equal(on.home, dollar.root);
+    assert.equal(setAutostart(dollar, false, o).enabled, false);
+
+    // the same folder reached through a symbolic link
+    fs.symlinkSync(path.join(outside, "a$HOME"), path.join(outside, "link"));
+    setAutostart(dollar, true, o);
+    assert.equal(setAutostart(new Home(path.join(outside, "link", "oh")), false, o).enabled, false);
+
+    // an entry for a home folder that was deleted is removed, and the user is told
+    const gone = new Home(path.join(outside, "gone", "oh"));
+    setAutostart(gone, true, o);
+    const other = new Home(path.join(outside, "other"));
+    const st = setAutostart(other, false, o);
+    assert.equal(st.enabled, false);
+    assert.equal(st.removedStale, gone.root);
+
+    setAutostart(gone, true); // the name main uses, in the temporary config folder
+    await main(["autostart", "off", "--home", other.root]);
+    assert.equal(lines.at(-1), `Removed the startup entry for ${gone.root}, which no longer holds an OpenHermes installation.`);
+  } finally {
+    console.log = log;
+    if (saved === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = saved;
+    cleanup();
   }
 });

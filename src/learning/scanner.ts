@@ -101,6 +101,14 @@ export function scanSkillDir(dir: string): Finding[] {
   return findings;
 }
 
+/** The first line of an error, without the trailing colon the YAML parser puts before its excerpt. */
+const firstLine = (err: unknown) => (err as Error).message.split("\n")[0]!.replace(/:\s*$/, "");
+
+/** Says what is wrong with a SKILL.md that readSkillNote could not read, for people and for the agent. */
+export function skillProblem(note: { failed: "read" | "parse"; reason: string }): string {
+  return note.failed === "read" ? `the file cannot be read (${note.reason})` : `its properties at the top of the file cannot be read (${note.reason})`;
+}
+
 /** A fingerprint of everything in a skill except SKILL.md's properties. Approval is tied to it. */
 export function skillTreeHash(dir: string): string {
   const h = crypto.createHash("sha256");
@@ -115,6 +123,38 @@ export function skillTreeHash(dir: string): string {
 }
 
 export type Trust = "trusted" | "review" | "blocked";
+
+export type SkillNote =
+  | { ok: true; data: Record<string, any>; body: string }
+  | { ok: false; failed: "read" | "parse"; reason: string; blocked: boolean };
+
+/**
+ * Reads a SKILL.md for listings that must not fail because of one damaged skill. A file that
+ * cannot be read and properties that cannot be parsed are told apart so the message says which.
+ * When the properties cannot be parsed, `blocked` says whether they still visibly carry
+ * `trust: blocked`, so a skill you blocked stays hidden instead of coming back under review.
+ */
+export function readSkillNote(file: string): SkillNote {
+  let text: string;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch (err) {
+    return { ok: false, failed: "read", reason: firstLine(err), blocked: false };
+  }
+  try {
+    const { data, body } = parseNote<unknown>(text);
+    // properties that are a list or a single value carry no fields; treat them as empty
+    return { ok: true, data: data && typeof data === "object" && !Array.isArray(data) ? (data as Record<string, any>) : {}, body };
+  } catch (err) {
+    const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text)?.[1] ?? "";
+    return {
+      ok: false,
+      failed: "parse",
+      reason: firstLine(err),
+      blocked: /^\s*trust:\s*["']?blocked["']?\s*$/m.test(frontmatter),
+    };
+  }
+}
 
 /**
  * How far a skill is trusted right now. A skill you wrote yourself is trusted. An imported skill

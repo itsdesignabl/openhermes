@@ -19,9 +19,9 @@ export interface ToolContext {
   userText: string;
   /**
    * Call after every write inside the home folder, so it is indexed and versioned.
-   * Pass `created` as true when the write made a new file: an edit to a skill the user wrote must not be taken for one the agent wrote.
+   * `created` says whether the write made a new file: an edit to a skill the user wrote must not be taken for one the agent wrote.
    */
-  wrote(absPath: string, created?: boolean): void;
+  wrote(absPath: string, created: boolean): void;
   /** Call after reading a file, so skill use can be counted. */
   read?(absPath: string): void;
 }

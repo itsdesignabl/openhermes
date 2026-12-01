@@ -191,7 +191,7 @@ const editFile = defineTool({
     }
     const { text, note } = guardSkillTrust(ctx, abs, () => latest, latest.replace(old_text, () => new_text));
     writeAtomic(abs, text);
-    ctx.wrote(abs);
+    ctx.wrote(abs, false);
     return `Edited ${ctx.home.display(abs)}.${note}`;
   },
 });
@@ -222,7 +222,8 @@ const memoryAdd = defineTool({
         : target === "user"
           ? path.join(ctx.home.vault, "Memory", "USER.md")
           : path.join(ctx.home.vault, "Memory", "Daily", `${today}.md`);
-    const current = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : target === "daily" ? `# ${today}\n` : "";
+    const existed = fs.existsSync(file);
+    const current = existed ? fs.readFileSync(file, "utf8") : target === "daily" ? `# ${today}\n` : "";
     const entry = target === "daily" ? `- ${new Date().toTimeString().slice(0, 5)} ${text.trim()}` : `- ${text.trim()}`;
     const next = current.replace(/\s*$/, "\n") + entry + "\n";
     const limit = target === "memory" ? cfg.memory_max_chars : target === "user" ? cfg.user_max_chars : Infinity;
@@ -232,7 +233,7 @@ const memoryAdd = defineTool({
       );
     }
     writeAtomic(file, next);
-    ctx.wrote(file);
+    ctx.wrote(file, !existed);
     return `Saved to ${ctx.home.display(file)}.`;
   },
 });
@@ -270,8 +271,8 @@ const importFile = defineTool({
         `Copy of \`${src}\`. The original was not changed and later changes to it are not reflected here.\n`,
       ),
     );
-    ctx.wrote(dest);
-    ctx.wrote(note);
+    ctx.wrote(dest, true);
+    ctx.wrote(note, true);
     return `Imported to ${ctx.home.display(dest)} (${files} file${files === 1 ? "" : "s"}). Read it with read_file or list_files using the path '${path.relative(ctx.home.vault, dest).split(path.sep).join("/")}'.`;
   },
 });

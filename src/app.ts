@@ -31,7 +31,7 @@ import { builtinTools } from "./tools/builtin.js";
 import type { ToolContext } from "./tools/types.js";
 import { Learner } from "./learning/learner.js";
 import { recordSkillUse } from "./learning/curator.js";
-import { stampSkill } from "./learning/proposals.js";
+import { stampSkill, unstampedSkill } from "./learning/proposals.js";
 import { recordTurn } from "./eval/metrics.js";
 import { VaultHistory } from "./vault/git.js";
 import { VaultWatcher } from "./vault/watcher.js";
@@ -423,10 +423,15 @@ export class App {
       wrote: (abs, created) => {
         const rel = path.relative(this.home.vault, abs).split(path.sep).join("/");
         if (skillPath.test(rel)) {
+          // The agent's own skill: this write created it, or an earlier one did but could not stamp it.
+          const own = created || unstampedSkill(this.home, rel);
           try {
-            stampSkill(abs, { agent, session: sessionFile }, created === true);
+            stampSkill(abs, { agent, session: sessionFile }, own);
+            if (own) unstampedSkill(this.home, rel, false);
           } catch {
-            // a skill file without readable properties is left as the agent wrote it
+            // A skill file without readable properties is left as the agent wrote it. If the agent created it,
+            // that is noted, so the next edit stamps it as the agent's and not as one the user wrote by hand.
+            if (own) unstampedSkill(this.home, rel, true);
           }
         }
         this.recordWrite(abs, turn);

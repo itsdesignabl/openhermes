@@ -199,6 +199,31 @@ function normalized(s: string): string {
 }
 
 /**
+ * SKILL.md files the agent created but could not stamp, because their properties could not be read at the time.
+ * Kept outside the vault so a later edit still counts such a skill as the agent's own and not as one the user wrote.
+ */
+function unstampedFile(home: Home): string {
+  return path.join(home.data, "learning", "unstamped-skills.json");
+}
+
+/** Whether `rel` (a vault-relative SKILL.md path) is a skill the agent created but could not stamp; `mark` adds or removes it. */
+export function unstampedSkill(home: Home, rel: string, mark?: boolean): boolean {
+  const key = rel.toLowerCase();
+  let list: string[] = [];
+  try {
+    list = JSON.parse(fs.readFileSync(unstampedFile(home), "utf8")) as string[];
+  } catch {
+    // no record yet
+  }
+  const has = list.includes(key);
+  if (mark === undefined || mark === has) return has;
+  list = mark ? [...list, key] : list.filter((k) => k !== key);
+  fs.mkdirSync(path.dirname(unstampedFile(home)), { recursive: true });
+  fs.writeFileSync(unstampedFile(home), JSON.stringify(list, null, 2));
+  return has;
+}
+
+/**
  * Called when the agent writes a SKILL.md itself during a conversation: records where it came from.
  * `created` is true when that write made the file. A skill the user wrote by hand keeps, or gets, `source: user`.
  */

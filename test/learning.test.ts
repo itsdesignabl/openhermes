@@ -423,6 +423,27 @@ test("a skill the user wrote by hand stays the user's when the agent edits or ov
   );
 });
 
+test("a skill the agent created but could not stamp is still the agent's on its next edit", async () => {
+  await withApp([], async ({ app, home }) => {
+    const ctx = app.toolContext("main", "", undefined, "", "Sessions/s.md");
+    const file = v(home, "Skills/odd-one/SKILL.md");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    // properties that cannot be read: stamping fails, and the file is left as the agent wrote it
+    fs.writeFileSync(file, "---\nname: [odd\n---\n\nSteps.\n");
+    ctx.wrote(file, true);
+    assert.equal(read(home, "Skills/odd-one/SKILL.md"), "---\nname: [odd\n---\n\nSteps.\n");
+    // the next write fixes the properties: the skill is recorded as the agent's own, not as the user's
+    fs.writeFileSync(file, "---\nname: odd-one\ndescription: Odd\n---\n\nSteps.\n");
+    ctx.wrote(file, false);
+    assert.equal(parseNote<any>(read(home, "Skills/odd-one/SKILL.md")).data.provenance.source, "self");
+    // a hand-written skill the agent never created is still the user's
+    fs.mkdirSync(v(home, "Skills/mine"), { recursive: true });
+    fs.writeFileSync(v(home, "Skills/mine/SKILL.md"), "---\nname: mine\ndescription: Mine\n---\n\nSteps.\n");
+    ctx.wrote(v(home, "Skills/mine/SKILL.md"), false);
+    assert.equal(parseNote<any>(read(home, "Skills/mine/SKILL.md")).data.provenance.source, "user");
+  });
+});
+
 test("cleanup: removes repeats, merges a nearly full memory, archives only unused skills the agent wrote", async () => {
   const filler = Array.from({ length: 60 }, (_, i) => `- Fact number ${i} about the harbour survey and its many details`).join("\n");
   const merged = Array.from({ length: 20 }, (_, i) => `Merged fact ${i} about the harbour survey and the tides`);

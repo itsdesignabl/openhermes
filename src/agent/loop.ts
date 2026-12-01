@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { Bus } from "../kernel/bus.js";
 import type { ChatMessage, Provider, ToolSpec } from "../provider/openai.js";
 import { conversationSize, fitConversation, isContextOverflow, toolsWireChars } from "./budget.js";
+import { keepEnds } from "../util/text.js";
 import type { HookRunner } from "../hooks/runner.js";
 import type { Tool, ToolContext } from "../tools/types.js";
 
@@ -162,9 +163,8 @@ export async function runTurn(o: TurnOptions): Promise<TurnResult> {
         output = `Error: ${(err as Error).message}`;
         if (args === undefined) await o.bus.emit("tool.requested", { sessionId: o.sessionId, id: call.id, name: call.name, args: call.arguments });
       }
-      if (output.length > o.maxToolOutputChars) {
-        output = output.slice(0, o.maxToolOutputChars) + `\n[truncated: ${output.length} characters in total]`;
-      }
+      // the start and the end are kept, since the end of a long result usually holds the error or the summary
+      output = keepEnds(output, o.maxToolOutputChars);
       produced.push({ role: "tool", tool_call_id: call.id, content: output });
       await o.bus.emit("tool.finished", {
         sessionId: o.sessionId,

@@ -8,6 +8,7 @@ import { App } from "../src/app.js";
 import { DockerBackend } from "../src/backend/docker.js";
 import { exec, stopRunningCommands } from "../src/backend/exec.js";
 import { hitTimeLimit, MAX_OUTPUT } from "../src/backend/types.js";
+import { keepEnds } from "../src/util/text.js";
 import { shellQuote, SshBackend } from "../src/backend/ssh.js";
 import { Gateway } from "../src/gateway/gateway.js";
 import { ConfigSchema } from "../src/kernel/config.js";
@@ -649,17 +650,63 @@ test("long output keeps its start and its end within the limit, and says what wa
   // output within the limit comes back whole, with no marker
   const short = await exec("seq 1 1000", [], { shell: true, timeoutS: 60 });
   assert.equal(short.output, Array.from({ length: 1000 }, (_, i) => i + 1).join("\n"));
-  // the ssh and docker backends run their program through exec too, so they keep the end the same way
+  // the ssh backend runs its program through exec too (as docker does, which needs Docker and is not run here),
+  // so it keeps the end the same way
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "oh-ssh-"));
   try {
+    // a stand-in for ssh that runs the remote command locally, without the `timeout` wrapper, which macOS lacks
     const fake = path.join(dir, "fake-ssh.sh");
-    fs.writeFileSync(fake, `#!/bin/sh\nfor last; do :; done\nexec sh -c "$last"\n`, { mode: 0o755 });
+    fs.writeFileSync(fake, `#!/bin/sh\nfor last; do :; done\nexec sh -c "$(printf '%s' "$last" | sed 's/timeout -s KILL [0-9]* //')"\n`, { mode: 0o755 });
     const ssh = new SshBackend(() => ConfigSchema.parse({ backend: { type: "ssh", ssh: { binary: fake, host: "build.example", workdir: dir } } }));
     const remote = await ssh.run("seq 1 100000; echo FINAL-LINE", 60);
     assert.equal(remote.output, result.output);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+/** True when the text has half of a two-unit character without the other half. */
+const brokenPair = (text: string) => /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(text);
+
+test("long output is never cut through the middle of a character, and what was left out is counted in characters", posixOnly, async () => {
+  // 149,999 letters put the first cut inside the first emoji; one letter at the end puts the second cut inside one too.
+  // Each emoji write stays under the size a pipe passes in one piece, so no character arrives in two chunks.
+  const script =
+    `const w = (s) => new Promise((r) => process.stdout.write(s, () => setTimeout(r, 5)));` +
+    `(async () => { await w("a".repeat(149999)); for (let i = 0; i < 40; i++) await w("\u{1F600}".repeat(1000)); await w("z"); })();`;
+  const result = await exec(process.execPath, ["-e", script], { timeoutS: 60 });
+  assert.equal(result.code, 0);
+  assert.equal(brokenPair(result.output), false);
+  const marker = /\n\[… (\d+) characters left out …\]\n/.exec(result.output)!;
+  assert.ok(marker);
+  assert.ok(result.output.startsWith("a".repeat(149999) + marker[0]), "the start stops before the emoji it would split");
+  const kept = result.output.replace(marker[0], "");
+  assert.ok(kept.endsWith("\u{1F600}z"));
+  assert.ok(kept.length <= MAX_OUTPUT);
+  assert.equal([...kept].length + Number(marker[1]), 149999 + 40000 + 1, "kept plus left out is every character printed");
+
+  // the same holds for the cut every tool result gets before the model sees it
+  const text = "a".repeat(5) + "\u{1F600}".repeat(20) + "z";
+  const cut = keepEnds(text, 8); // both cuts (after 6 units, and 2 units from the end) fall inside an emoji
+  assert.equal(brokenPair(cut), false);
+  assert.equal(cut, "a".repeat(5) + "\n[… 20 characters left out …]\n" + "z");
+  assert.equal(keepEnds("short", 10), "short");
+});
+
+test("a long tool result reaches the model with its start and its end, and says what was left out", async () => {
+  await withApp(
+    [{ calls: [cmd("seq 1 2000; echo FINAL-LINE")] }, { content: "done" }],
+    async ({ app, provider }) => {
+      await app.send("go");
+      const out = provider.lastToolOutputs()[0]!;
+      assert.ok(out.startsWith("exit code 0\n1\n2\n3\n"), out.slice(0, 50));
+      assert.ok(out.endsWith("\n1999\n2000\nFINAL-LINE"), out.slice(-50));
+      const marker = /\n\[… (\d+) characters left out …\]\n/.exec(out)!;
+      assert.ok(marker, "the model is told that output is missing");
+      assert.equal(out.length - marker[0].length, 1000);
+    },
+    { config: { agent_loop: { max_tool_output_chars: 1000 } } },
+  );
 });
 
 test("an unknown backend refuses commands instead of guessing", async () => {

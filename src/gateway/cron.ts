@@ -9,8 +9,6 @@ export function parseDuration(text: string): number | null {
 interface Field {
   values: Set<number>;
   any: boolean;
-  // starts with "*", such as "*" or "*/15"
-  wild: boolean;
 }
 
 const RANGES: [number, number][] = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 7]];
@@ -43,13 +41,23 @@ function parseField(text: string, index: number): Field {
     if (lo > hi) throw new Error(`bad range '${part}'`);
     for (let v = lo; v <= hi; v += step) values.add(index === 4 && v === 7 ? 0 : v);
   }
-  return { values, any: text === "*", wild: text.startsWith("*") };
+  return { values, any: text === "*" };
 }
 
 /** Wall-clock fields of a time: minute, hour, day of month, month (1-12), weekday (0 = Sunday). */
 type Wall = [number, number, number, number, number];
 
-function compile(expr: string) {
+interface Compiled {
+  matches: (wall: Wall) => boolean;
+  fixedTime: boolean;
+}
+
+// The scheduler asks about every job on every tick, so each expression is parsed once.
+const compiled = new Map<string, Compiled>();
+
+function compile(expr: string): Compiled {
+  const known = compiled.get(expr);
+  if (known) return known;
   const parts = expr.trim().split(/\s+/);
   if (parts.length !== 5) throw new Error("a schedule needs five fields: minute hour day month weekday");
   const [minute, hour, dom, month, dow] = parts.map(parseField) as [Field, Field, Field, Field, Field];
@@ -60,8 +68,13 @@ function compile(expr: string) {
     // cron rule: when both day fields are restricted, either one matching is enough
     return dom.any || dow.any ? domOk && dowOk : domOk || dowOk;
   };
-  // a job at a fixed time of day, as opposed to one that repeats through the day like "*/15 * * * *"
-  return { matches, fixedTime: !minute.wild && !hour.wild };
+  // A job at fixed times of day names one minute and not every hour ("30 2 * * *", "0 9,17 * * *").
+  // Others repeat through the day ("*/15 * * * *", "0 * * * *", "5,35 0-23 * * *") and simply follow
+  // real time when clocks change.
+  const c = { matches, fixedTime: minute.values.size === 1 && hour.values.size < 24 };
+  if (compiled.size >= 200) compiled.clear();
+  compiled.set(expr, c);
+  return c;
 }
 
 const localWall = (d: Date): Wall => [d.getMinutes(), d.getHours(), d.getDate(), d.getMonth() + 1, d.getDay()];
@@ -81,29 +94,36 @@ export function parseCron(expr: string): (date: Date) => boolean {
  * Time moves forward in real minutes and only the fields are read in local time, because stepping the
  * local clock goes wrong when daylight saving time changes. Around those changes it follows the usual
  * cron rules:
- * - When clocks go forward, a time that does not exist that day (02:30 in a skipped hour) runs at the
- *   first minute after the gap (03:00), so a daily job is not lost.
- * - When clocks go back, a job at a fixed time of day ("30 1 * * *") runs only the first time that
- *   hour comes round; a job that repeats through the day (every 15 minutes) keeps running as real
- *   time passes.
+ * - When clocks go forward, a job at a fixed time that does not exist that day (02:30 in a skipped
+ *   hour) runs at the first minute after the gap (03:00), so a daily job is not lost.
+ * - When clocks go back, a job at a fixed time ("30 1 * * *") runs only once in the repeated hour:
+ *   the second time round is skipped if the first was in the minute of `after` or later, which is
+ *   the case when `after` is the job's last run. If the first came earlier (the job was not being
+ *   watched yet), the second one runs.
+ * Jobs that repeat through the day just follow real time: none of this applies to them.
  */
 export function nextRun(expr: string, after: Date): Date | null {
   const { matches, fixedTime } = compile(expr);
-  let t = Math.floor(after.getTime() / 60_000) * 60_000;
+  const start = Math.floor(after.getTime() / 60_000) * 60_000;
+  let t = start;
+  let prevWall = wallMs(new Date(t));
   for (let i = 0; i < 366 * 24 * 60; i++) {
-    const prevWall = wallMs(new Date(t));
     t += 60_000;
     const d = new Date(t);
     const wall = wallMs(d);
-    // clocks went forward: check the wall-clock minutes that were skipped
-    for (let w = prevWall + 60_000; w < wall; w += 60_000) {
+    // clocks went forward: a fixed-time job checks the wall-clock minutes that were skipped
+    for (let w = prevWall + 60_000; fixedTime && w < wall; w += 60_000) {
       const s = new Date(w);
       if (matches([s.getUTCMinutes(), s.getUTCHours(), s.getUTCDate(), s.getUTCMonth() + 1, s.getUTCDay()])) return d;
     }
+    prevWall = wall;
     if (!matches(localWall(d))) continue;
-    // clocks went back within the last day: was this same wall-clock minute already passed earlier?
-    const shift = d.getTimezoneOffset() - new Date(t - 86_400_000).getTimezoneOffset();
-    if (fixedTime && shift > 0 && wallMs(new Date(t - shift * 60_000)) === wall) continue;
+    if (fixedTime) {
+      // clocks went back within the last day: did this same wall-clock minute already come round?
+      const shift = d.getTimezoneOffset() - new Date(t - 86_400_000).getTimezoneOffset();
+      const first = t - shift * 60_000;
+      if (shift > 0 && first >= start && wallMs(new Date(first)) === wall) continue;
+    }
     return d;
   }
   return null;

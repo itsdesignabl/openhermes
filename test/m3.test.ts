@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { App } from "../src/app.js";
@@ -359,6 +360,38 @@ test("ssh backend: the command reaches the remote shell intact, in the work fold
   const longAgo = Date.now() - 5000;
   assert.ok(hitTimeLimit(137, longAgo, 5) && hitTimeLimit(124, longAgo, 5));
   assert.ok(!hitTimeLimit(124, Date.now(), 5) && !hitTimeLimit(1, longAgo, 5) && !hitTimeLimit(null, longAgo, 5));
+});
+
+test("a time limit stops the command and anything it started", { skip: process.platform === "win32" ? "uses a POSIX shell" : false }, async () => {
+  const base = path.join(os.tmpdir(), `oh-timeout-${process.pid}-${Date.now()}`);
+  const pidFile = `${base}.pid`;
+  const survived = `${base}.survived`;
+  const started = Date.now();
+  let pid = 0;
+  try {
+    // The background program writes a file two seconds in, after the one-second limit. If the limit
+    // stopped it, that file never appears. Checking what it does, not whether its process id still
+    // exists, also holds where a stopped process lingers unreaped, as in some containers.
+    // `wait` holds the shell open, so the time limit is what ends it.
+    const command = `(sleep 2; echo yes > ${JSON.stringify(survived)}) & echo $! > ${JSON.stringify(pidFile)}; wait`;
+    const result = await exec(command, [], { shell: true, timeoutS: 1 });
+    assert.ok(Date.now() - started < 5000, "returned when the time limit hit");
+    assert.equal(result.code, null);
+    assert.match(result.output, /exceeded 1s/);
+    pid = Number(fs.readFileSync(pidFile, "utf8").trim());
+    await new Promise((r) => setTimeout(r, 2500));
+    assert.equal(fs.existsSync(survived), false, "the program the command started was still running after the time limit");
+  } finally {
+    if (pid) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // already gone
+      }
+    }
+    fs.rmSync(pidFile, { force: true });
+    fs.rmSync(survived, { force: true });
+  }
 });
 
 test("a command that leaves a child running returns when the command itself ends", { skip: process.platform === "win32" ? "uses a POSIX shell" : false }, async () => {

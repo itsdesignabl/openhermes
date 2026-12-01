@@ -1,8 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { Home } from "../kernel/home.js";
-import { effectiveTrust } from "../learning/scanner.js";
-import { parseNote } from "../vault/frontmatter.js";
+import { effectiveTrust, readSkillNote, skillProblem } from "../learning/scanner.js";
 
 function read(file: string, maxChars = 6000): string {
   if (!fs.existsSync(file)) return "";
@@ -18,12 +17,15 @@ export interface SkillInfo {
 
 const NOT_APPROVED = " [not yet approved: you may read it, but do not run commands or scripts from it]";
 
+/** Hears about each SKILL.md that cannot be listed normally (with the problem), and about each that can (null). */
+export type SkillWarn = (file: string, problem: string | null) => void;
+
 /**
- * The skills in the vault. A SKILL.md whose properties cannot be read is still listed under its
- * folder name, with the reason, so the agent can see the problem and repair the file; skipping it
- * would hide it, and letting the error through would fail every turn. `warn` hears about each one.
+ * The skills in the vault. A SKILL.md that cannot be read is still listed under its folder name,
+ * with the reason, so the agent can see the problem and repair the file; skipping it would hide it,
+ * and letting the error through would fail every turn. A skill you blocked stays hidden even then.
  */
-export function listSkills(home: Home, warn?: (message: string) => void): SkillInfo[] {
+export function listSkills(home: Home, warn?: SkillWarn): SkillInfo[] {
   const dir = path.join(home.vault, "Skills");
   if (!fs.existsSync(dir)) return [];
   const skills: SkillInfo[] = [];
@@ -32,26 +34,34 @@ export function listSkills(home: Home, warn?: (message: string) => void): SkillI
     const file = path.join(dir, entry.name, "SKILL.md");
     if (!fs.existsSync(file)) continue;
     const rel = `Skills/${entry.name}/SKILL.md`;
-    let data: { name?: string; description?: string; trust?: string };
-    try {
-      data = parseNote<typeof data>(fs.readFileSync(file, "utf8")).data;
-    } catch (err) {
-      const reason = (err as Error).message.split("\n")[0];
-      warn?.(`${rel}: its properties cannot be read, so the skill is listed without them: ${reason}`);
+    const note = readSkillNote(file);
+    if (!note.ok) {
+      const problem = skillProblem(note);
+      if (note.blocked) {
+        warn?.(rel, `${rel}: ${problem}. It is blocked, so the agent does not see it.`);
+        continue;
+      }
+      warn?.(rel, `${rel}: ${problem}. The skill is listed by its folder name until this is fixed.`);
       // its trust cannot be read either, and effectiveTrust treats it as under review: say so here too
-      skills.push({ name: entry.name, description: `[its properties at the top of the file cannot be read (${reason}); fix them before using this skill]${NOT_APPROVED}`, path: rel });
+      const hint = note.failed === "parse" ? "; fix them before using this skill" : "";
+      skills.push({ name: entry.name, description: `[${problem}${hint}]${NOT_APPROVED}`, path: rel });
       continue;
     }
+    warn?.(rel, null);
     const trust = effectiveTrust(file);
     if (trust === "blocked") continue;
-    const note = trust === "review" ? NOT_APPROVED : "";
-    skills.push({ name: data.name ?? entry.name, description: (data.description ?? "") + note, path: rel });
+    const { name, description } = note.data;
+    skills.push({
+      name: typeof name === "string" && name.trim() ? name : entry.name,
+      description: (typeof description === "string" ? description : "") + (trust === "review" ? NOT_APPROVED : ""),
+      path: rel,
+    });
   }
   return skills;
 }
 
 /** The system prompt is rebuilt every turn, so edits made in Obsidian apply immediately. */
-export function buildSystemPrompt(home: Home, agentName: string, commandsNote = "", warn?: (message: string) => void): string {
+export function buildSystemPrompt(home: Home, agentName: string, commandsNote = "", warn?: SkillWarn): string {
   const agentDir = path.join(home.vault, "Agents", agentName);
   // an agent may keep private memory in its own folder; it is added to the shared memory
   const parts: string[] = [];

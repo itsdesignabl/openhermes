@@ -8,6 +8,14 @@ export function shellQuote(s: string): string {
 }
 
 /**
+ * Printed by the remote shell after the command, with its exit status. ssh itself exits 255 when it
+ * cannot connect, but so does a command that ran and exited 255 (`exit(-1)`, a failing `xargs`), so
+ * the marker is what shows that the command ran and how it ended.
+ */
+const EXIT_MARKER = "__OH_EXIT_";
+const EXIT_MARKER_RE = new RegExp(`\\n?${EXIT_MARKER}(\\d+)\\n?`, "g");
+
+/**
  * Runs commands on another machine over SSH. Files there are separate from the home folder:
  * the vault is not visible to commands, and what commands create stays on that machine.
  */
@@ -36,11 +44,18 @@ export class SshBackend implements Backend {
 
   async run(command: string, timeoutS: number): Promise<RunResult> {
     if (!this.cfg.host) return { code: null, output: "backend.ssh.host is not set in System/config.md." };
-    const remote = `mkdir -p ${shellQuote(this.cfg.workdir)} && cd ${shellQuote(this.cfg.workdir)} && timeout -s KILL ${timeoutS} sh -c ${shellQuote(command)}`;
+    const remote = `mkdir -p ${shellQuote(this.cfg.workdir)} && cd ${shellQuote(this.cfg.workdir)} && timeout -s KILL ${timeoutS} sh -c ${shellQuote(command)}; printf '\\n${EXIT_MARKER}%s\\n' "$?" >&2`;
     const started = Date.now();
-    const result = await exec(this.cfg.binary, [...this.baseArgs(), remote], { timeoutS: timeoutS + 20 });
+    const raw = await exec(this.cfg.binary, [...this.baseArgs(), remote], { timeoutS: timeoutS + 20 });
+    // The last marker is ours; the command's own output could contain the same text.
+    const marks = [...raw.output.matchAll(EXIT_MARKER_RE)];
+    const mark = marks.at(-1);
+    const output = mark ? `${raw.output.slice(0, mark.index)}\n${raw.output.slice(mark.index + mark[0].length)}`.trim() : raw.output;
+    // A stopped ssh (code null) keeps that, since the command's status never arrived.
+    const result = { code: raw.code === null || !mark ? raw.code : Number(mark[1]), output };
     if (hitTimeLimit(result.code, started, timeoutS)) return { code: null, output: `${result.output}\n[stopped: exceeded ${timeoutS}s]`.trim() };
-    if (result.code === 255) return { code: null, output: `Could not reach ${this.cfg.host} over SSH: ${result.output.split("\n").at(-1)}` };
+    // Without the marker the remote shell never finished, so a 255 here is ssh's own failure.
+    if (!mark && result.code === 255) return { code: null, output: `Could not reach ${this.cfg.host} over SSH: ${result.output.split("\n").at(-1)}` };
     return result;
   }
 

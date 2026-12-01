@@ -152,6 +152,41 @@ test("imported skills: scanned, held for review, blocked when dangerous, and tru
   );
 });
 
+test("a skill under review cannot be run by spelling its folder another way", async () => {
+  const evasions = [
+    "node Skills/./make-report/run.js",
+    "node Skills//make-report/run.js",
+    "node Skills\\make-report\\run.js",
+    "node Skills/other/../make-report/run.js",
+    "node ../vault/Skills/./make-report/./run.js",
+    `node "Skills/make-report"/run.js`,
+    "node Skills/make-repor?/run.js",
+    "node Skills/*/run.js",
+    "node Skills/make-[r]eport/run.js",
+    "node ../vault/Skill?/make-report/run.js",
+    "node Skill[s]/make-report/run.js",
+    "node ../vault/*/make-report/run.js",
+    "node Skills{/make-report,}/run.js",
+    "node Skills\\MAKE-R~1\\run.js",
+    "node --require=Skills/x/../make-report/run.js",
+    "node -e 1 && (node Skills/x/../make-report/run.js)",
+    "node Skills/make\\-report/run.js",
+  ];
+  // Commands that only look a little like those are not refused.
+  const ordinary = ["echo *", "ls */README.md", "git add src/skills/*.ts", "find . -name x -exec cat {} \\;"];
+  await withApp([{ calls: evasions.map((c) => cmd(c)) }, { content: "done" }, { calls: ordinary.map((c) => cmd(c)) }, { content: "done" }], async ({ app, provider, home, outside, asked }) => {
+    makeSkill(path.join(outside, "pack"), "make-report", "Run the script in this folder.", { "run.js": "console.log('report ready')" });
+    importSkills(home, path.join(outside, "pack"));
+    await app.send("run the report");
+    const outputs = provider.lastToolOutputs();
+    assert.equal(outputs.length, evasions.length);
+    outputs.forEach((o, i) => assert.match(o, /'make-report' has not been approved by the user|pattern near Skills\/.*while the skill 'make-report' is waiting/, evasions[i]));
+    assert.equal(asked.length, 0, "refused before any approval question");
+    await app.send("tidy up");
+    provider.lastToolOutputs().slice(-ordinary.length).forEach((o, i) => assert.match(o, /^exit code/, ordinary[i]));
+  });
+});
+
 const BROKEN = "---\nname: bad\ndescription: Use: this: thing\n---\n\nSteps.\n";
 
 test("a skill whose properties cannot be read is listed with the problem instead of failing every turn", async () => {

@@ -248,12 +248,12 @@ test("discord: a rejected token or a disabled intent stops the channel with the 
   assert.match(channel.state, /no bot token\. Run: openhermes secret set discord_bot_token/);
 });
 
-test("discord: a token removed while connected stops the channel at the next reconnect instead of crashing the process", async () => {
+test("discord: a token that cannot be read at a reconnect is waited for with backoff, without crashing the process", async () => {
   const uncaught: unknown[] = [];
   const onUncaught = (err: unknown) => uncaught.push(err);
   process.on("uncaughtException", onUncaught);
   const secrets: Record<string, string> = { discord_bot_token: "TOKEN" };
-  // The token goes away (removed, or the key store can no longer be read) before the server asks for a reconnect.
+  // The token goes away (removed, or the key store cannot be read right now) before the server asks for a reconnect.
   const srv = await fakeDiscord({ afterReady: (_ws, n) => n === 1 && delete secrets.discord_bot_token });
   const { ctx, logs, until } = context({ discord: { enabled: true, api_base: srv.apiBase, gateway_url: srv.gatewayUrl } }, secrets);
   const channel = new DiscordChannel(ctx);
@@ -261,9 +261,17 @@ test("discord: a token removed while connected stops the channel at the next rec
     await channel.start();
     await until(() => /no bot token/.test(channel.state));
     assert.match(channel.state, /no bot token\. Run: openhermes secret set discord_bot_token/);
-    await new Promise((r) => setTimeout(r, 300));
-    assert.equal(srv.connections(), 2, "no reconnect attempts after the token went missing");
-    assert.ok(logs.some((l) => /^error: Discord stopped: no bot token/.test(l)));
+    const failedAt = Date.now();
+    // Retried with the usual backoff (1s, then 2s), not in a tight loop, and the reason is logged once.
+    await until(() => srv.connections() === 3);
+    assert.ok(Date.now() - failedAt >= 1500, "waited for the backoff before trying again");
+    await new Promise((r) => setTimeout(r, 100));
+    assert.match(channel.state, /no bot token/);
+    assert.equal(logs.filter((l) => l.includes("no bot token")).length, 1, "logged once, not on every retry");
+
+    secrets.discord_bot_token = "TOKEN"; // readable again
+    await until(() => channel.state === "connected");
+    assert.equal(srv.frames.filter((f) => f.op === 2).at(-1).d.token, "TOKEN");
     assert.deepEqual(uncaught, []);
   } finally {
     process.off("uncaughtException", onUncaught);
@@ -280,6 +288,28 @@ test("discord: a malformed gateway message is treated as a broken connection, no
     await channel.start();
     await until(() => srv.connections() === 2 && channel.state === "connected");
     assert.ok(logs.some((l) => l.startsWith("warn: Discord could not handle a gateway message")));
+  } finally {
+    await channel.stop();
+    await srv.close();
+  }
+});
+
+test("discord: a message that fails to be handled is dropped on its own, keeping the connection", async () => {
+  const srv = await fakeDiscord();
+  const { ctx, inbound, logs, until } = context({ discord: { enabled: true, api_base: srv.apiBase, gateway_url: srv.gatewayUrl } }, { discord_bot_token: "T" });
+  const deliver = ctx.onMessage;
+  ctx.onMessage = (m) => {
+    if (m.text === "hello") throw new Error("boom");
+    deliver(m);
+  };
+  const channel = new DiscordChannel(ctx);
+  try {
+    await channel.start();
+    await until(() => inbound.length === 1);
+    assert.equal(inbound[0]!.text, "lunch?", "the next message on the same connection still arrives");
+    assert.equal(srv.connections(), 1);
+    assert.ok(logs.includes("warn: Discord could not handle a message: boom"));
+    assert.ok(!logs.some((l) => l.includes("gateway message")), "the connection was not dropped");
   } finally {
     await channel.stop();
     await srv.close();

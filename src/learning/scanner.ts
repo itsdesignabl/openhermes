@@ -1,7 +1,8 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { parseNote } from "../vault/frontmatter.js";
+import { isDeepStrictEqual } from "node:util";
+import { formatNote, parseNote } from "../vault/frontmatter.js";
 
 export interface Finding {
   /** "block": the skill must not be used. "warn": worth a look before approving. */
@@ -100,6 +101,14 @@ export function scanSkillDir(dir: string): Finding[] {
   return findings;
 }
 
+/** The first line of an error, without the trailing colon the YAML parser puts before its excerpt. */
+const firstLine = (err: unknown) => (err as Error).message.split("\n")[0]!.replace(/:\s*$/, "");
+
+/** Says what is wrong with a SKILL.md that readSkillNote could not read, for people and for the agent. */
+export function skillProblem(note: { failed: "read" | "parse"; reason: string }): string {
+  return note.failed === "read" ? `the file cannot be read (${note.reason})` : `its properties at the top of the file cannot be read (${note.reason})`;
+}
+
 /** A fingerprint of everything in a skill except SKILL.md's properties. Approval is tied to it. */
 export function skillTreeHash(dir: string): string {
   const h = crypto.createHash("sha256");
@@ -114,6 +123,38 @@ export function skillTreeHash(dir: string): string {
 }
 
 export type Trust = "trusted" | "review" | "blocked";
+
+export type SkillNote =
+  | { ok: true; data: Record<string, any>; body: string }
+  | { ok: false; failed: "read" | "parse"; reason: string; blocked: boolean };
+
+/**
+ * Reads a SKILL.md for listings that must not fail because of one damaged skill. A file that
+ * cannot be read and properties that cannot be parsed are told apart so the message says which.
+ * When the properties cannot be parsed, `blocked` says whether they still visibly carry
+ * `trust: blocked`, so a skill you blocked stays hidden instead of coming back under review.
+ */
+export function readSkillNote(file: string): SkillNote {
+  let text: string;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch (err) {
+    return { ok: false, failed: "read", reason: firstLine(err), blocked: false };
+  }
+  try {
+    const { data, body } = parseNote<unknown>(text);
+    // properties that are a list or a single value carry no fields; treat them as empty
+    return { ok: true, data: data && typeof data === "object" && !Array.isArray(data) ? (data as Record<string, any>) : {}, body };
+  } catch (err) {
+    const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text)?.[1] ?? "";
+    return {
+      ok: false,
+      failed: "parse",
+      reason: firstLine(err),
+      blocked: /^\s*trust:\s*["']?blocked["']?\s*$/m.test(frontmatter),
+    };
+  }
+}
 
 /**
  * How far a skill is trusted right now. A skill you wrote yourself is trusted. An imported skill
@@ -130,4 +171,69 @@ export function effectiveTrust(skillFile: string): Trust {
   if (data.provenance?.source !== "import") return data.trust === "review" ? "review" : "trusted";
   if (data.trust !== "trusted") return "review";
   return data.provenance.approved_hash === skillTreeHash(path.dirname(skillFile)) ? "trusted" : "review";
+}
+
+/** The properties of a SKILL.md the agent is about to write. Text whose properties cannot be read is refused. */
+export function skillProps(text: string): { data: Record<string, any>; body: string } {
+  let note;
+  try {
+    note = parseNote<Record<string, any>>(text);
+  } catch (e) {
+    throw new Error(`The properties at the top of SKILL.md are not valid YAML: ${(e as Error).message}`);
+  }
+  if (!note.data || typeof note.data !== "object" || Array.isArray(note.data)) throw new Error("The properties at the top of SKILL.md must be a YAML mapping.");
+  return note;
+}
+
+export interface KeptSkill {
+  text: string;
+  /** "kept": the agent's trust or provenance were replaced by the earlier ones. "review": an imported skill went back under review. */
+  changed: "kept" | "review" | null;
+}
+
+/**
+ * What a SKILL.md holds when the agent writes it with its file tools. Only the user raises a skill's
+ * trust (`openhermes skills trust`), so the `trust` and `provenance` the agent wrote are replaced by
+ * what the file held before. Any change the agent makes to an imported skill puts it back under review,
+ * including a change to its properties alone, which the approval fingerprint does not cover: that is
+ * intended, the user approves the skill again. A blocked skill stays blocked. A new skill gets no
+ * provenance, so it counts as one the agent wrote itself.
+ * `before` is the file as it was before this write, or undefined when it did not exist.
+ * When the agent's text already holds the right trust and provenance it is written as it is, so its
+ * comments, quoting and line endings survive.
+ */
+export function keepSkillTrust(before: string | undefined, after: string): KeptSkill {
+  const note = skillProps(after);
+  let trust: unknown;
+  let provenance: unknown;
+  let review = false;
+  if (before === undefined) {
+    // a skill the agent writes itself is trusted anyway, so any trust level it gives it may stay; a provenance claiming the user approved it or it was imported may not
+    if (["trusted", "review", "blocked"].includes(note.data.trust)) trust = note.data.trust;
+  } else {
+    let old: Record<string, any> | undefined;
+    try {
+      old = parseNote<Record<string, any>>(before).data ?? {};
+    } catch {
+      // what the skill was is unknown, so it waits for the user to approve it
+    }
+    if (!old) {
+      trust = "review";
+      review = true;
+    } else {
+      trust = old.trust;
+      provenance = old.provenance;
+      if (old.provenance?.source === "import" && old.trust !== "blocked") {
+        trust = "review";
+        review = old.trust !== "review";
+      }
+    }
+  }
+  if (isDeepStrictEqual(note.data.trust, trust) && isDeepStrictEqual(note.data.provenance, provenance)) return { text: after, changed: null };
+  const data = { ...note.data };
+  delete data.trust;
+  delete data.provenance;
+  if (trust !== undefined) data.trust = trust;
+  if (provenance !== undefined) data.provenance = provenance;
+  return { text: formatNote(data, note.body), changed: review ? "review" : "kept" };
 }

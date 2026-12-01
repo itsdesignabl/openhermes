@@ -2,6 +2,7 @@ import { spawn, spawnSync, type ChildProcess, type SpawnOptions } from "node:chi
 import os from "node:os";
 import { StringDecoder } from "node:string_decoder";
 import { MAX_OUTPUT, type RunResult } from "./types.js";
+import { countChars, cutAfter, cutBefore, HEAD_SHARE, leftOutLine } from "../util/text.js";
 
 /**
  * Stops a program and anything it started. A signal to the shell alone leaves its children running,
@@ -89,6 +90,12 @@ export function exec(file: string, args: string[], options: SpawnOptions & { tim
       return resolve({ code: null, output: `Could not start ${file}: ${(err as Error).message}` });
     }
     let out = "";
+    // Past MAX_OUTPUT the end is kept as well, since it usually holds the error or the summary. out keeps the
+    // first three quarters of the limit and tail the last quarter; what falls between is counted and left out.
+    let headSize = Math.floor(MAX_OUTPUT * HEAD_SHARE);
+    const tailSize = MAX_OUTPUT - headSize;
+    let tail = "";
+    let leftOut = 0;
     /** Why the program was stopped: the time limit, or OpenHermes shutting down. */
     let stopReason: string | null = null;
     // Set once the program has exited, so a time limit that lands while its last output is still arriving
@@ -96,6 +103,18 @@ export function exec(file: string, args: string[], options: SpawnOptions & { tim
     let exited = false;
     const add = (d: string) => {
       if (out.length < MAX_OUTPUT) out += d.toString();
+      // out only ever holds the start, so the line above always appends: what goes past headSize moves on to
+      // tail. headSize moves back by one if the cut would split a character, and then stays, keeping the order.
+      if (out.length > headSize) {
+        headSize = cutBefore(out, headSize);
+        tail += out.slice(headSize);
+        out = out.slice(0, headSize);
+      }
+      if (tail.length > tailSize) {
+        const start = cutAfter(tail, tail.length - tailSize);
+        leftOut += countChars(tail, 0, start);
+        tail = tail.slice(start);
+      }
     };
     // Each stream is decoded as UTF-8 by its own decoder, so a character whose bytes arrive in two chunks
     // stays one character instead of becoming two replacement characters.
@@ -150,6 +169,8 @@ export function exec(file: string, args: string[], options: SpawnOptions & { tim
       add(stdoutText.end());
       add(stderrText.end());
       clearTimeout(timer);
+      // the model is told that output is missing, and how much
+      out += (leftOut ? leftOutLine(leftOut) : "") + tail;
       child.stdout!.destroy();
       child.stderr!.destroy();
       resolve({ code: stopReason ? null : code, output: out.trim() + (stopReason ? `\n[stopped: ${stopReason}]` : ""), ...(separate ? { stdout: streams.stdout + decoders.stdout.end(), stderr: streams.stderr + decoders.stderr.end() } : {}) });

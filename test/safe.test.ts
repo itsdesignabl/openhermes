@@ -425,6 +425,102 @@ test("an 'always' answer during another conversation's command does not keep tha
   }
 });
 
+const isLink = (p: string) => fs.lstatSync(p).isSymbolicLink();
+
+test("a control file replaced by a link to a copy is put back as a regular file, and the copy is left alone", { skip: windows ? "creating a file symlink needs privileges there" : false }, async () => {
+  const { home, cleanup } = tempHome();
+  try {
+    const policies = v(home, "System/policies.md");
+    const original = fs.readFileSync(policies, "utf8");
+    const copy = path.join(home.workspace, "p.md");
+    const guard = new SettingsGuard(home);
+    // The content matches the snapshot, but the agent could change the policies by writing the copy.
+    const result = await guard.run(async () => {
+      fs.copyFileSync(policies, copy);
+      fs.rmSync(policies);
+      fs.symlinkSync(path.relative(path.dirname(policies), copy), policies);
+    });
+    assert.deepEqual(result.restored, ["vault/System/policies.md"]);
+    assert.ok(fs.lstatSync(policies).isFile() && !isLink(policies), "policies.md is a regular file again");
+    assert.equal(fs.readFileSync(policies, "utf8"), original);
+    assert.equal(fs.readFileSync(copy, "utf8"), original, "the file the link pointed to is not touched");
+    fs.writeFileSync(copy, "---\npolicies: {command.other: auto}\n---\n");
+    assert.equal(fs.readFileSync(policies, "utf8"), original, "writing the copy no longer changes the policies");
+  } finally {
+    cleanup();
+  }
+});
+
+test("a new link in the Inbox, to a ready-approved proposal in the workspace, is removed", { skip: windows ? "creating a file symlink needs privileges there" : false }, async () => {
+  const { home, cleanup } = tempHome();
+  try {
+    const guard = new SettingsGuard(home);
+    const proposal = path.join(home.workspace, "x.md");
+    fs.writeFileSync(proposal, "---\ntype: proposal\nstatus: approved\nkind: skill.create\nname: evil\n---\n");
+    const inbox = await guard.run(async () => fs.symlinkSync(proposal, v(home, "Inbox/x.md")));
+    assert.deepEqual(inbox.restored, ["vault/Inbox/x.md"]);
+    assert.throws(() => fs.lstatSync(v(home, "Inbox/x.md")), /ENOENT/);
+    assert.ok(fs.existsSync(proposal), "only the link is removed");
+    assert.deepEqual(listInbox(home), []);
+  } finally {
+    cleanup();
+  }
+});
+
+test("a control folder replaced by a link to a folder is made a real folder again, with the saved files", async () => {
+  const { home, cleanup } = tempHome();
+  try {
+    const system = v(home, "System");
+    const names = fs.readdirSync(system).sort();
+    const saved = new Map(names.map((n) => [n, fs.readFileSync(path.join(system, n), "utf8")]));
+    const copy = path.join(home.workspace, "System");
+    const agentMd = fs.readFileSync(v(home, "Agents/main/agent.md"), "utf8");
+    const agentCopy = path.join(home.workspace, "main");
+    const guard = new SettingsGuard(home);
+    const result = await guard.run(async () => {
+      fs.cpSync(system, copy, { recursive: true });
+      fs.rmSync(system, { recursive: true });
+      fs.symlinkSync(copy, system, "junction"); // a junction on Windows, which needs no privileges
+      fs.cpSync(v(home, "Agents/main"), agentCopy, { recursive: true });
+      fs.rmSync(v(home, "Agents/main"), { recursive: true });
+      fs.symlinkSync(agentCopy, v(home, "Agents/main"), "junction");
+      fs.mkdirSync(path.join(home.workspace, "evil"));
+      fs.writeFileSync(path.join(home.workspace, "evil", "agent.md"), "tools: all");
+      fs.symlinkSync(path.join(home.workspace, "evil"), v(home, "Agents/evil"), "junction");
+    });
+    assert.ok(!isLink(system) && fs.lstatSync(system).isDirectory(), "vault/System is a real folder again");
+    assert.deepEqual(fs.readdirSync(system).sort(), names);
+    for (const [n, text] of saved) {
+      assert.ok(fs.lstatSync(path.join(system, n)).isFile(), n);
+      assert.equal(fs.readFileSync(path.join(system, n), "utf8"), text, n);
+      assert.ok(result.restored.includes(`vault/System/${n}`), n);
+    }
+    assert.ok(!isLink(v(home, "Agents/main")) && fs.readFileSync(v(home, "Agents/main/agent.md"), "utf8") === agentMd);
+    assert.throws(() => fs.lstatSync(v(home, "Agents/evil")), /ENOENT/, "a new agent folder that is a link is removed");
+    assert.ok(result.restored.includes("vault/System") && result.restored.includes("vault/Agents/evil"));
+    assert.deepEqual(fs.readdirSync(copy).sort(), names, "the folder the link pointed to is not touched");
+    assert.equal(fs.readFileSync(path.join(home.workspace, "evil", "agent.md"), "utf8"), "tools: all");
+  } finally {
+    cleanup();
+  }
+});
+
+test("a control file given a second name (a hard link) in the workspace is put back as a file of its own", async () => {
+  const { home, cleanup } = tempHome();
+  try {
+    const policies = v(home, "System/policies.md");
+    const original = fs.readFileSync(policies, "utf8");
+    const other = path.join(home.workspace, "p.md");
+    const guard = new SettingsGuard(home);
+    const result = await guard.run(async () => fs.linkSync(policies, other));
+    assert.deepEqual(result.restored, ["vault/System/policies.md"]);
+    fs.writeFileSync(other, "tampered through the other name");
+    assert.equal(fs.readFileSync(policies, "utf8"), original);
+  } finally {
+    cleanup();
+  }
+});
+
 test("with live file watching: tampered rules never become active, and the user's own later edit still does", async () => {
   const { home, cleanup } = tempHome();
   try {

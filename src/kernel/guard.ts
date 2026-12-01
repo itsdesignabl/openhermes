@@ -7,23 +7,77 @@ import type { Home } from "./home.js";
  * and the notes in the Inbox through which the user approves things. The agent's file tools
  * refuse to write them. A shell command that runs directly on the computer is not bound by
  * that, so these files are watched around every such command and put back if they changed.
+ *
+ * Every entry is listed, not only regular files: a link here is read through by the program,
+ * so a command could otherwise put one in place and then change the settings by writing the
+ * file it points to.
  */
 export function controlFiles(home: Home): string[] {
   const out: string[] = [];
   const list = (dir: string, keep: (name: string) => boolean) => {
-    if (!fs.existsSync(dir)) return;
-    for (const e of fs.readdirSync(dir, { withFileTypes: true })) if (e.isFile() && keep(e.name)) out.push(path.join(dir, e.name));
+    if (!isDir(dir)) return;
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) if (!e.isDirectory() && keep(e.name)) out.push(path.join(dir, e.name));
   };
   list(path.join(home.vault, "System"), () => true);
   list(path.join(home.vault, "Inbox"), (n) => n.toLowerCase().endsWith(".md"));
-  const agents = path.join(home.vault, "Agents");
-  if (fs.existsSync(agents)) {
-    for (const e of fs.readdirSync(agents, { withFileTypes: true })) {
-      const f = path.join(agents, e.name, "agent.md");
-      if (e.isDirectory() && fs.existsSync(f)) out.push(f);
-    }
+  for (const dir of agentDirs(home)) {
+    const f = path.join(dir, "agent.md");
+    if (form(f)) out.push(f);
   }
   return out;
+}
+
+/** The agents' folders, including one that is a link to a folder. */
+function agentDirs(home: Home): string[] {
+  const agents = path.join(home.vault, "Agents");
+  if (!isDir(agents)) return [];
+  return fs.readdirSync(agents).map((n) => path.join(agents, n)).filter(isDir);
+}
+
+/** The folders that hold control files, as they are now. */
+function controlDirs(home: Home): string[] {
+  const v = home.vault;
+  return [path.join(v, "System"), path.join(v, "Inbox"), path.join(v, "Agents"), ...agentDirs(home)].map((d) => path.resolve(d));
+}
+
+function isDir(p: string): boolean {
+  try {
+    return fs.statSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * What an entry is, looked at itself and never through a link: "file", "dir", the target of a
+ * link (a Windows junction counts as one), or the identity of a file with more than one name.
+ * A hard link is a second name for the same file, so writing the other name changes this one.
+ * null when nothing is there.
+ */
+function form(p: string): string | null {
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(p);
+  } catch {
+    return null;
+  }
+  if (st.isSymbolicLink()) {
+    try {
+      return `link:${fs.readlinkSync(p)}`;
+    } catch {
+      return "link";
+    }
+  }
+  if (st.isDirectory()) return "dir";
+  if (st.isFile() && st.nlink <= 1) return "file";
+  return `other:${st.dev}:${st.ino}:${st.nlink}`;
+}
+
+/** Removes what is at a path. A link is removed itself: what it points to is never touched. */
+function removeEntry(p: string): void {
+  const f = form(p);
+  if (f === "dir") fs.rmSync(p, { recursive: true, force: true }); // does not follow links inside
+  else if (f) fs.unlinkSync(p); // also removes a link to a folder, or a junction on Windows
 }
 
 /** Whether a command's text refers to the agent's own settings, approvals, keys or program. */
@@ -51,6 +105,12 @@ export class SettingsGuard {
   private depth = 0;
   private baseline = new Map<string, Buffer>();
   /**
+   * What each control file and control folder was at the start (see form()). Content alone is
+   * not enough: a link to a copy with the same content would pass, and the copy can be written.
+   */
+  private forms = new Map<string, string>();
+  private dirForms = new Map<string, string>();
+  /**
    * Control files this process wrote while a command was running, and what they held afterwards.
    * null means the write removed the file. A shell command is not recorded here, so its changes
    * are still undone. Several conversations run at once, and a review or an "always" approval
@@ -74,16 +134,23 @@ export class SettingsGuard {
     return rel.startsWith("system/") || (rel.startsWith("inbox/") && !rel.slice(6).includes("/")) || /^agents\/[^/]+\/agent\.md$/.test(rel);
   }
 
-  private snapshot(): Map<string, Buffer> {
-    const snap = new Map<string, Buffer>();
+  private snapshot(): void {
+    this.baseline = new Map();
+    this.forms = new Map();
+    this.dirForms = new Map();
     for (const f of controlFiles(this.home)) {
+      const file = path.resolve(f);
       try {
-        snap.set(path.resolve(f), fs.readFileSync(f));
+        this.baseline.set(file, fs.readFileSync(file));
+        this.forms.set(file, form(file)!);
       } catch {
         // unreadable right now: not part of the reference
       }
     }
-    return snap;
+    for (const dir of controlDirs(this.home)) {
+      const f = form(dir);
+      if (f) this.dirForms.set(dir, f);
+    }
   }
 
   /**
@@ -138,19 +205,41 @@ export class SettingsGuard {
   /** Puts every control file back to the reference. Returns what had to be put back. */
   private restore(): string[] {
     const restored: string[] = [];
-    const now = new Set(controlFiles(this.home).map((f) => path.resolve(f)));
+    // Folders first: a control folder replaced by a link (or anything else) is removed, without
+    // following it, and made again, so that nothing below it is read or written through the link.
+    for (const [dir, was] of this.dirForms) {
+      const is = form(dir);
+      if (is === was) continue;
+      if (is) {
+        removeEntry(dir);
+        restored.push(dir);
+      }
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    for (const dir of controlDirs(this.home)) {
+      const is = form(dir);
+      if (this.dirForms.has(dir) || !is || is === "dir") continue;
+      removeEntry(dir); // a new link to a folder, such as an agent's folder pointing into the workspace
+      restored.push(dir);
+    }
     for (const [file, content] of this.baseline) {
-      const current = this.read(file);
-      if (current && current.equals(content)) continue;
-      if (this.keptByAgent(file, current)) continue;
+      const is = form(file);
+      const was = this.forms.get(file);
+      const current = is && is !== "dir" ? this.read(file) : null;
+      if (is === was && current && current.equals(content)) continue;
+      // This process writes regular files; a link or the like in their place is never its own.
+      if ((is === was || is === "file" || is === null) && this.keptByAgent(file, current)) continue;
+      // Whatever is there and is not a regular file, a link with the same content included, is
+      // removed itself, and the saved copy goes back as a regular file. Nothing is written through a link.
+      if (is !== "file") removeEntry(file);
       fs.mkdirSync(path.dirname(file), { recursive: true });
       fs.writeFileSync(file, content);
       restored.push(file);
     }
-    for (const file of now) {
+    for (const file of controlFiles(this.home).map((f) => path.resolve(f))) {
       if (this.baseline.has(file)) continue;
-      if (this.keptByAgent(file, this.read(file))) continue;
-      fs.rmSync(file, { force: true }); // a control file that did not exist before, such as a ready-approved Inbox note
+      if (form(file) === "file" && this.keptByAgent(file, this.read(file))) continue;
+      removeEntry(file); // a control file that did not exist before, such as a ready-approved Inbox note or a link
       restored.push(file);
     }
     const names = restored.map((f) => this.home.display(f));
@@ -159,7 +248,7 @@ export class SettingsGuard {
   }
 
   async run<T>(fn: () => Promise<T>): Promise<GuardResult<T>> {
-    if (this.depth === 0) this.baseline = this.snapshot();
+    if (this.depth === 0) this.snapshot();
     this.depth++;
     let restored: string[] = [];
     try {
@@ -173,6 +262,8 @@ export class SettingsGuard {
       this.depth--;
       if (this.depth === 0) {
         this.baseline = new Map();
+        this.forms = new Map();
+        this.dirForms = new Map();
         this.agentWrites = new Map();
         // events for these files were ignored meanwhile: let the owner look at the settled state once
         this.onSettled();

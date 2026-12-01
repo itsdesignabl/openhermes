@@ -540,8 +540,25 @@ export class App {
     return usesBundled && !this.opts.provider ? this.config.local_model.context_tokens : this.config.provider.context_tokens;
   }
 
+  /** The problem last logged for each skill file. */
+  private readonly skillProblems = new Map<string, string>();
+
+  /**
+   * The system prompt is rebuilt every turn, so a damaged skill is logged once rather than on every
+   * turn. Once it reads fine again it is forgotten, so breaking it again is reported again.
+   */
+  private noteSkillProblem(file: string, problem: string | null): void {
+    if (problem === null) {
+      this.skillProblems.delete(file);
+      return;
+    }
+    if (this.skillProblems.get(file) === problem) return;
+    this.skillProblems.set(file, problem);
+    void this.bus.emit("log", { level: "warn", message: problem });
+  }
+
   private systemFor(session: Session | undefined, agent: string): string {
-    const base = buildSystemPrompt(this.home, agent, this.backend.describe());
+    const base = buildSystemPrompt(this.home, agent, this.backend.describe(), (file, problem) => this.noteSkillProblem(file, problem));
     return session?.summary ? `${base}\n\n## Earlier in this conversation\n\n${session.summary}` : base;
   }
 
@@ -583,6 +600,10 @@ export class App {
     const old = session.history.slice(0, count > 0 ? count : session.history.length);
     // the summarising call has to fit the window too
     const room = Math.max(1500, Math.floor((budget.windowTokens - budget.reserveTokens - 400) * budget.charsPerToken) - session.summary.length);
+    // A new conversation can be started while the model writes (`newSession` does not wait): the
+    // session is cleared, or replaced when another agent takes the key. The summary describes the
+    // old conversation, so it must not land in the new one.
+    const resets = session.resets;
     const provider = await this.getProvider(agent);
     const result = await provider.chat(
       [
@@ -593,6 +614,10 @@ export class App {
     );
     const summary = result.content.replace(/<think>[\s\S]*?<\/think>/g, "").trim().slice(0, this.config.session.summary_max_chars);
     if (!summary) return; // nothing usable: the turns stay, and are simply left out when they do not fit
+    if (session.resets !== resets || this.sessions.get(session.key) !== session) {
+      void this.bus.emit("log", { level: "info", message: "Left out a summary of an earlier conversation: a new one was started while it was written." });
+      return;
+    }
     session.compact(count, summary);
   }
 

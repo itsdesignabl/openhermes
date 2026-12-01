@@ -1,8 +1,31 @@
 import type { Policies, PolicyAction, PolicyValue } from "./config.js";
 
-/** true: allow once. "always": allow, and for commands add it to the allowlist. false: decline. */
+/** true: allow once. "always": allow, and for commands and tools add it to the allowlist. false: decline. */
 export type Approval = boolean | "always";
 export type Approver = (action: PolicyAction, detail: string) => Promise<Approval>;
+
+/**
+ * Whether an approval question for `action` can offer "always": only commands and tool-server tools
+ * have an allowlist to add to. Shared by every client that asks, so they offer the same choices.
+ */
+export function canAlways(action: string): boolean {
+  return /^(command\.|mcp\.)/.test(action);
+}
+
+/** What answering "always" allows from now on, in words for the question: "this command" or "this tool". */
+export function alwaysWhat(action: string): string {
+  return action.startsWith("mcp.") ? "this tool" : "this command";
+}
+
+/**
+ * Reads a typed answer to a [y/N/a] question. Only "a" or "always" on its own means always, because it
+ * changes the allowlist for good: a reply such as "allow" must not do that by accident.
+ */
+export function readApproval(reply: string, canAlways: boolean): Approval {
+  const r = reply.trim().toLowerCase();
+  if (canAlways && (r === "a" || r === "always")) return "always";
+  return /^y/.test(r);
+}
 
 export class PolicyDenied extends Error {
   constructor(action: string, reason: string) {

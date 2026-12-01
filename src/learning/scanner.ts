@@ -1,7 +1,8 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { parseNote } from "../vault/frontmatter.js";
+import { isDeepStrictEqual } from "node:util";
+import { formatNote, parseNote } from "../vault/frontmatter.js";
 
 export interface Finding {
   /** "block": the skill must not be used. "warn": worth a look before approving. */
@@ -170,4 +171,69 @@ export function effectiveTrust(skillFile: string): Trust {
   if (data.provenance?.source !== "import") return data.trust === "review" ? "review" : "trusted";
   if (data.trust !== "trusted") return "review";
   return data.provenance.approved_hash === skillTreeHash(path.dirname(skillFile)) ? "trusted" : "review";
+}
+
+/** The properties of a SKILL.md the agent is about to write. Text whose properties cannot be read is refused. */
+export function skillProps(text: string): { data: Record<string, any>; body: string } {
+  let note;
+  try {
+    note = parseNote<Record<string, any>>(text);
+  } catch (e) {
+    throw new Error(`The properties at the top of SKILL.md are not valid YAML: ${(e as Error).message}`);
+  }
+  if (!note.data || typeof note.data !== "object" || Array.isArray(note.data)) throw new Error("The properties at the top of SKILL.md must be a YAML mapping.");
+  return note;
+}
+
+export interface KeptSkill {
+  text: string;
+  /** "kept": the agent's trust or provenance were replaced by the earlier ones. "review": an imported skill went back under review. */
+  changed: "kept" | "review" | null;
+}
+
+/**
+ * What a SKILL.md holds when the agent writes it with its file tools. Only the user raises a skill's
+ * trust (`openhermes skills trust`), so the `trust` and `provenance` the agent wrote are replaced by
+ * what the file held before. Any change the agent makes to an imported skill puts it back under review,
+ * including a change to its properties alone, which the approval fingerprint does not cover: that is
+ * intended, the user approves the skill again. A blocked skill stays blocked. A new skill gets no
+ * provenance, so it counts as one the agent wrote itself.
+ * `before` is the file as it was before this write, or undefined when it did not exist.
+ * When the agent's text already holds the right trust and provenance it is written as it is, so its
+ * comments, quoting and line endings survive.
+ */
+export function keepSkillTrust(before: string | undefined, after: string): KeptSkill {
+  const note = skillProps(after);
+  let trust: unknown;
+  let provenance: unknown;
+  let review = false;
+  if (before === undefined) {
+    // a skill the agent writes itself is trusted anyway, so any trust level it gives it may stay; a provenance claiming the user approved it or it was imported may not
+    if (["trusted", "review", "blocked"].includes(note.data.trust)) trust = note.data.trust;
+  } else {
+    let old: Record<string, any> | undefined;
+    try {
+      old = parseNote<Record<string, any>>(before).data ?? {};
+    } catch {
+      // what the skill was is unknown, so it waits for the user to approve it
+    }
+    if (!old) {
+      trust = "review";
+      review = true;
+    } else {
+      trust = old.trust;
+      provenance = old.provenance;
+      if (old.provenance?.source === "import" && old.trust !== "blocked") {
+        trust = "review";
+        review = old.trust !== "review";
+      }
+    }
+  }
+  if (isDeepStrictEqual(note.data.trust, trust) && isDeepStrictEqual(note.data.provenance, provenance)) return { text: after, changed: null };
+  const data = { ...note.data };
+  delete data.trust;
+  delete data.provenance;
+  if (trust !== undefined) data.trust = trust;
+  if (provenance !== undefined) data.provenance = provenance;
+  return { text: formatNote(data, note.body), changed: review ? "review" : "kept" };
 }

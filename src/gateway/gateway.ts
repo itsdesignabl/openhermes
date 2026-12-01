@@ -213,7 +213,7 @@ export class Gateway {
     const command = m.text.trim().toLowerCase();
     if (command === "/new" || command === "/reset") {
       // waits for a turn still running in this chat, so the reset cannot cut it off halfway
-      await this.app.resetWhenIdle(conversation);
+      await this.app.resetWhenIdle(conversation, agent);
       this.app.conversation(conversation, agent, true);
       return channel.send(m.peer, "Started a new conversation.");
     }
@@ -299,7 +299,8 @@ export class Gateway {
   async runScheduled(r: ScheduledRun): Promise<string> {
     const target = this.resolveTarget(r.target, r.agent);
     const conversation = `${r.agent}:${r.kind}:${r.name}`;
-    this.app.newSession(conversation);
+    // waits for the previous run of this job, if it is still going, so its conversation is not cleared under it
+    await this.app.resetWhenIdle(conversation, r.agent);
     const result = await this.app.send(r.prompt, {
       conversation,
       agent: r.agent,

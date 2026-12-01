@@ -328,16 +328,27 @@ export class App {
     return this.conversation(this.defaultAgent + LOCAL_SUFFIX);
   }
 
-  /** Starts a conversation afresh at once. Use `resetWhenIdle` when a turn may be running in it. */
-  newSession(key: string = this.defaultAgent + LOCAL_SUFFIX): void {
-    const session = this.conversation(key);
+  /**
+   * Starts a conversation afresh at once. Use `resetWhenIdle` when a turn may be running in it.
+   * Pass the agent the conversation is routed to: without it a conversation not loaded yet would
+   * start as the default agent, with that agent's prompt and tools.
+   */
+  newSession(key: string = this.defaultAgent + LOCAL_SUFFIX, agent?: string): void {
+    // Loaded with what was saved, so turns not reviewed before a restart are still reviewed now.
+    const session = this.conversation(key, agent, true);
+    // the review takes its own copy of the messages, so clearing them right after loses nothing
     this.learner.beforeReset(session);
     session.reset();
+    if (agent && session.agentName !== agent) {
+      // The new conversation belongs to the agent asked for. The old one is cleared above, so nothing
+      // still holding it (a summary queued after its last turn) can save its turns back under this key.
+      this.sessions.set(key, new Session(this.home, key, agent));
+    }
   }
 
   /** Starts a conversation afresh once the turn running in it, if any, has finished. */
-  resetWhenIdle(key: string = this.defaultAgent + LOCAL_SUFFIX): Promise<void> {
-    return this.inLane(key, async () => this.newSession(key));
+  resetWhenIdle(key: string = this.defaultAgent + LOCAL_SUFFIX, agent?: string): Promise<void> {
+    return this.inLane(key, async () => this.newSession(key, agent));
   }
 
   conversations(): Session[] {

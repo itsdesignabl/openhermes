@@ -160,30 +160,57 @@ test("import from Hermes Agent: its memory format and nested skill folders are u
   }
 });
 
-test("import: lines that look like passwords or keys are left out of every copied file, archive included", () => {
+test("import: lines that look like passwords or keys are masked in every copied file, archive and skills included", () => {
   const { home, outside, cleanup } = tempHome();
   try {
     const src = path.join(outside, ".hermes");
+    const P = "[left out on import: this line looked like a password or key]";
     const key = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ\n-----END OPENSSH PRIVATE KEY-----";
     w(path.join(src, "SOUL.md"), "You are Hermes.\nThe deploy token is xoxb-abcdefghijklmnopqrstu\n");
     w(path.join(src, "HEARTBEAT.md"), "- Check the inbox\n- Log in with password: hunter2\n");
     w(path.join(src, "memories", "MEMORY.md"), "Deploys go out on Thursdays\n§\napi key: sk-live-ABCDEFGHIJKLMNOPQRSTUV\n");
     w(path.join(src, "memories", "USER.md"), `Is a night owl\n§\n${key}\n§\nPrefers tea\n`);
-    w(path.join(src, "memories", "2026-02-01.md"), "# 2026-02-01\n\nPushed the fix with ghp_abcdefghijklmnopqrstuvwx today.\nThe build is green.\n");
+    // prose the check also catches is marked, not lost, and the report says where to find it
+    w(path.join(src, "memories", "2026-02-01.md"), "# 2026-02-01\n\nPushed the fix with ghp_abcdefghijklmnopqrstuvwx today.\nYour secret: you love puns\nThe build is green.\n");
+    w(path.join(src, "memories", "2026-02-02.md"), "-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBFabcdef\n-----END PGP PRIVATE KEY BLOCK-----\nKept.\n");
+    // a BEGIN line with no END masks that line only, not the rest of the file
+    w(path.join(src, "memories", "2026-02-03.md"), "Pasted -----BEGIN RSA PRIVATE KEY----- by mistake\nStill here.\nAnd this.\n");
+    // a day an earlier import copied with its secret line is not added again
+    w(path.join(src, "memories", "2026-02-04.md"), "Old import.\ntoken=abc999\n");
+    w(path.join(home.vault, "Memory", "Daily", "2026-02-04.md"), "Old import.\ntoken=abc999\n");
+    w(path.join(src, "skills", "ops", "deploy", "SKILL.md"), "---\nname: deploy\ndescription: Deploy it\ntoken: ghp_zyxwvutsrqponmlkjihgfedc\n---\n\n1. Log in:\n   - password: hunter2\n2. Run run.sh\n");
+    w(path.join(src, "skills", "ops", "deploy", "run.sh"), "export TOKEN=xyz123\necho deploy\n");
 
     const report = importAgent(home, loadConfig(home), "hermes", src);
     const v = (rel: string) => fs.readFileSync(path.join(home.vault, rel), "utf8");
     for (const [f, text] of Object.entries(snapshot(home.root))) {
-      for (const secret of ["xoxb-", "hunter2", "sk-live-", "ghp_", "PRIVATE KEY", "b3BlbnNzaC1rZXkt"]) assert.ok(!text.includes(secret), `${secret} copied into ${f}`);
+      for (const secret of ["xoxb-", "hunter2", "sk-live-", "ghp_", "PRIVATE KEY", "b3BlbnNzaC1rZXkt", "lQOYBF", "xyz123", "love puns"]) assert.ok(!text.includes(secret), `${secret} copied into ${f}`);
     }
-    assert.equal(v("Agents/main/SOUL.md"), "You are Hermes.\n");
-    assert.match(v("Agents/main/HEARTBEAT.md"), /- Check the inbox/);
-    assert.equal(v("Imports/hermes/MEMORY.md"), "Deploys go out on Thursdays\n§\n");
-    assert.equal(v("Imports/hermes/USER.md"), "Is a night owl\n§\n§\nPrefers tea\n");
-    assert.equal(v("Memory/Daily/2026-02-01.md"), "# 2026-02-01\n\nThe build is green.\n");
+    assert.equal(v("Agents/main/SOUL.md"), `You are Hermes.\n${P}\n`);
+    assert.equal(v("Agents/main/HEARTBEAT.md"), `- Check the inbox\n- ${P}\n`);
+    assert.equal(v("Imports/hermes/MEMORY.md"), `Deploys go out on Thursdays\n§\n${P}\n`);
+    assert.equal(v("Imports/hermes/USER.md"), `Is a night owl\n§\n${P}\n§\nPrefers tea\n`);
+    assert.equal(v("Memory/Daily/2026-02-01.md"), `# 2026-02-01\n\n${P}\n${P}\nThe build is green.\n`);
+    assert.equal(v("Memory/Daily/2026-02-02.md"), `${P}\nKept.\n`);
+    assert.equal(v("Memory/Daily/2026-02-03.md"), `${P}\nStill here.\nAnd this.\n`);
+    assert.equal(v("Memory/Daily/2026-02-04.md"), "Old import.\ntoken=abc999\n");
+    assert.match(report.steps.find((s) => s.what === "Daily notes")!.detail, /^3 copied to Memory\/Daily\.$/);
+    const skill = v("Skills/deploy/SKILL.md");
+    // In the frontmatter the line becomes a YAML comment, so the properties still parse (and are rewritten on import).
+    assert.equal(parseNote<any>(skill).data.token, undefined);
+    assert.match(skill, /1\. Log in:\n   - \[left out on import/);
+    assert.equal(parseNote<any>(skill).data.trust, "review");
+    assert.equal(v("Skills/deploy/run.sh"), `${P}\necho deploy\n`);
+
     const step = report.steps.find((s) => s.what === "Passwords and keys")!;
-    assert.match(step.detail, /^5 lines that look like passwords or keys left out of the copied and archived files \(/);
-    for (const f of ["SOUL.md", "HEARTBEAT.md", "MEMORY.md", "USER.md", "2026-02-01.md"]) assert.ok(step.detail.includes(f), f);
+    assert.equal(step.status, "manual");
+    assert.match(
+      step.detail,
+      /^16 lines that look like passwords or keys were replaced with a placeholder in the copies: SOUL\.md:2, HEARTBEAT\.md:2, memories\/MEMORY\.md:3, memories\/USER\.md:3, memories\/USER\.md:4, memories\/USER\.md:5, memories\/2026-02-01\.md:3, memories\/2026-02-01\.md:4, memories\/2026-02-02\.md:1, memories\/2026-02-02\.md:2 and 6 more\. The originals in .* are unchanged/,
+    );
+
+    const again = importAgent(home, loadConfig(home), "hermes", src);
+    assert.match(again.steps.find((s) => s.what === "Daily notes")!.detail, /^0 copied to Memory\/Daily\.$/, "nothing is added twice");
   } finally {
     cleanup();
   }

@@ -8,20 +8,23 @@ import { runEval } from "../src/eval/toolcalling.js";
 import { builtinTools } from "../src/tools/builtin.js";
 import { ScriptedProvider, tempHome } from "./helpers.js";
 
+/** A fixed answer to every approval, or a function that decides (and may act while the approval is pending). */
+type Answer = boolean | ((action: string, detail: string) => boolean);
+
 async function withApp(
   steps: ConstructorParameters<typeof ScriptedProvider>[0],
-  fn: (x: { app: App; provider: ScriptedProvider; home: App["home"]; outside: string; asked: string[]; answer: { value: boolean } }) => Promise<void>,
+  fn: (x: { app: App; provider: ScriptedProvider; home: App["home"]; outside: string; asked: string[]; answer: { value: Answer } }) => Promise<void>,
 ) {
   const { home, outside, cleanup } = tempHome();
   const provider = new ScriptedProvider(steps);
   const asked: string[] = [];
-  const answer = { value: true };
+  const answer: { value: Answer } = { value: true };
   const app = await App.start(home, {
     provider,
     watch: false,
     approver: async (action, detail) => {
       asked.push(`${action}: ${detail}`);
-      return answer.value;
+      return typeof answer.value === "function" ? answer.value(action, detail) : answer.value;
     },
   });
   try {
@@ -201,6 +204,87 @@ test("declined approvals stop the action and the model is told", async () => {
       assert.match(asked[0]!, /^command\.other: run: node -e/);
       assert.match(provider.lastToolOutputs()[0]!, /the user declined/);
       assert.ok(!fs.existsSync(path.join(home.workspace, "made.txt")));
+    },
+  );
+});
+
+test("a SKILL.md with a code block to run needs the executable-skill approval, whether written or edited", async () => {
+  const plain = "---\nname: deploy\ndescription: Deploy\n---\n\nBuild and deploy.\n";
+  const withBash = plain + "\n```bash\nnpm run deploy\n```\n";
+  await withApp(
+    [
+      { calls: [{ name: "write_file", args: { path: "Skills/deploy/SKILL.md", content: withBash } }] },
+      { calls: [{ name: "write_file", args: { path: "Skills/tidy/SKILL.md", content: plain } }] },
+      { calls: [{ name: "edit_file", args: { path: "Skills/tidy/SKILL.md", old_text: "Build and deploy.\n", new_text: "Build:\n\n```sh\nmake\n```\n" } }] },
+      { calls: [{ name: "write_file", args: { path: "Skills/tidy/run.sh", content: "make\n" } }] },
+      { content: "ok" },
+    ],
+    async ({ app, provider, home, asked, answer }) => {
+      answer.value = false;
+      await app.send("go");
+      const outputs = provider.lastToolOutputs();
+      assert.deepEqual(asked, [
+        "skill.edit_executable: write vault/Skills/deploy/SKILL.md",
+        "skill.edit_executable: edit vault/Skills/tidy/SKILL.md",
+        "skill.edit_executable: write vault/Skills/tidy/run.sh",
+      ], "a plain SKILL.md is written without asking");
+      assert.equal(outputs.length, 4);
+      assert.match(outputs[0]!, /the user declined/);
+      assert.match(outputs[1]!, /^Wrote vault\/Skills\/tidy\/SKILL\.md/);
+      assert.match(outputs[2]!, /the user declined/);
+      assert.match(outputs[3]!, /the user declined/);
+      assert.ok(!fs.existsSync(path.join(home.vault, "Skills", "deploy", "SKILL.md")));
+      assert.equal(fs.readFileSync(path.join(home.vault, "Skills", "tidy", "SKILL.md"), "utf8").includes("```"), false, "the declined edit left the file as it was");
+      assert.ok(!fs.existsSync(path.join(home.vault, "Skills", "tidy", "run.sh")));
+    },
+  );
+});
+
+test("removing commands from a SKILL.md, or writing one under a differently spelled Skills folder, also needs the executable-skill approval", async () => {
+  const withBash = "---\nname: ship\ndescription: Ship\n---\n\n```bash\nnpm run ship\n```\n";
+  await withApp(
+    [
+      { calls: [{ name: "edit_file", args: { path: "Skills/ship/SKILL.md", old_text: "```bash\nnpm run ship\n```\n", new_text: "Run the ship script.\n" } }] },
+      { calls: [{ name: "write_file", args: { path: "skills/other/SKILL.md", content: withBash } }] },
+      { content: "ok" },
+    ],
+    async ({ app, home, asked, answer }) => {
+      fs.mkdirSync(path.join(home.vault, "Skills", "ship"), { recursive: true });
+      fs.writeFileSync(path.join(home.vault, "Skills", "ship", "SKILL.md"), withBash);
+      answer.value = false;
+      await app.send("go");
+      assert.deepEqual(asked, ["skill.edit_executable: edit vault/Skills/ship/SKILL.md", "skill.edit_executable: write vault/skills/other/SKILL.md"]);
+      assert.equal(fs.readFileSync(path.join(home.vault, "Skills", "ship", "SKILL.md"), "utf8"), withBash, "the declined edit left the commands in place");
+    },
+  );
+});
+
+test("an edit approved as plain asks again if the file changed meanwhile so that the result runs commands", async () => {
+  const plain = "---\nname: tidy\ndescription: Tidy\n---\n\nStep one.\nStep two.\n";
+  await withApp(
+    [
+      { calls: [{ name: "edit_file", args: { path: "Skills/tidy/SKILL.md", old_text: "Step two.\n", new_text: "make\n" } }] },
+      { content: "ok" },
+    ],
+    async ({ app, home, asked, answer }) => {
+      const file = path.join(home.vault, "Skills", "tidy", "SKILL.md");
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, plain);
+      // plain skill edits are automatic by default; ask, so there is a wait for something else to act in
+      const policies = path.join(home.vault, "System", "policies.md");
+      fs.writeFileSync(policies, fs.readFileSync(policies, "utf8").replace(/skill\.edit: auto/, "skill.edit: ask"));
+      app.reloadConfig();
+      assert.equal(app.policies.policies["skill.edit"], "ask");
+      // While the plain edit waits for approval, the file changes so that the edited line ends up
+      // inside a code block. What is written then runs commands, which was not what was approved.
+      answer.value = (action) => {
+        if (action !== "skill.edit") return false;
+        fs.writeFileSync(file, plain.replace("Step two.\n", "```bash\nStep two.\n```\n"));
+        return true;
+      };
+      await app.send("go");
+      assert.deepEqual(asked, ["skill.edit: edit vault/Skills/tidy/SKILL.md", "skill.edit_executable: edit vault/Skills/tidy/SKILL.md"]);
+      assert.ok(!fs.readFileSync(file, "utf8").includes("make"), "the combined edit was not written");
     },
   );
 });

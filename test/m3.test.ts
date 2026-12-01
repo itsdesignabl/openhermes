@@ -541,10 +541,17 @@ test("a command that leaves a child running returns when the command itself ends
 test("a character whose bytes arrive in two pieces comes back whole, on stdout and on stderr", async () => {
   // é is 0xC3 0xA9 in UTF-8; the pause makes the two bytes arrive as separate chunks
   for (const stream of ["stdout", "stderr"]) {
-    const script = `process.${stream}.write(Buffer.from([0xc3])); setTimeout(() => process.${stream}.write(Buffer.from([0xa9])), 100);`;
+    // the program exits only once its second write has gone out
+    const script = `process.${stream}.write(Buffer.from([0xc3])); setTimeout(() => process.${stream}.write(Buffer.from([0xa9]), () => process.exit(0)), 100);`;
     const result = await exec(process.execPath, ["-e", script], { timeoutS: 30 });
     assert.deepEqual(result, { code: 0, output: "é" }, stream);
   }
+});
+
+test("a partial character at the very end is not lost when a child left behind still holds the output", { skip: process.platform === "win32" ? "uses a POSIX shell" : false }, async () => {
+  // the background sleep keeps the pipe open, so the result comes from the program's exit, not from the pipe ending
+  const result = await exec("printf '\\303'; sleep 2 &", [], { shell: true, timeoutS: 30 });
+  assert.deepEqual(result, { code: 0, output: "\uFFFD" });
 });
 
 /** A command whose background program writes `survived` two seconds in, unless it is stopped first. */

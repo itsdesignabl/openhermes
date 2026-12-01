@@ -1,5 +1,6 @@
 import { spawn, spawnSync, type ChildProcess, type SpawnOptions } from "node:child_process";
 import os from "node:os";
+import { StringDecoder } from "node:string_decoder";
 import { MAX_OUTPUT, type RunResult } from "./types.js";
 
 /**
@@ -87,15 +88,15 @@ export function exec(file: string, args: string[], options: SpawnOptions & { tim
     // Set once the program has exited, so a time limit that lands while its last output is still arriving
     // does not relabel a finished command as stopped, or kill a child it left behind on purpose.
     let exited = false;
-    const add = (d: Buffer) => {
+    const add = (d: string) => {
       if (out.length < MAX_OUTPUT) out += d.toString();
     };
-    child.stdout!.on("data", add);
-    child.stderr!.on("data", add);
-    // Each stream is decoded as UTF-8 by itself, so a character whose bytes arrive in two chunks stays one
-    // character instead of becoming two replacement characters. What a stream still holds is passed on when it ends.
-    child.stdout!.setEncoding("utf8");
-    child.stderr!.setEncoding("utf8");
+    // Each stream is decoded as UTF-8 by its own decoder, so a character whose bytes arrive in two chunks
+    // stays one character instead of becoming two replacement characters.
+    const stdoutText = new StringDecoder("utf8");
+    const stderrText = new StringDecoder("utf8");
+    child.stdout!.on("data", (d: Buffer) => add(stdoutText.write(d)));
+    child.stderr!.on("data", (d: Buffer) => add(stderrText.write(d)));
     child.stdin!.on("error", () => {});
     child.stdin!.end(input ?? "");
     const timer = timeoutS
@@ -127,6 +128,9 @@ export function exec(file: string, args: string[], options: SpawnOptions & { tim
     const finish = (code: number | null) => {
       if (finished) return;
       finished = true;
+      // What a decoder still holds is passed on here: the streams may be closed below before they end by themselves.
+      add(stdoutText.end());
+      add(stderrText.end());
       clearTimeout(timer);
       child.stdout!.destroy();
       child.stderr!.destroy();

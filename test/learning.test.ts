@@ -43,24 +43,42 @@ test("what counts as executable, as a secret, and as a skill name", () => {
   assert.ok(hasExecutableSteps("Then call run_command with the build script."));
   assert.ok(!hasExecutableSteps("1. Read the notes.\n2. Write a summary.\n\n```markdown\n# Title\n```\n"));
   assert.ok(!hasExecutableSteps("Write `inline code` and carry on."));
-  // fences as CommonMark reads them: indented, under list items, longer than three marks, with attributes
+  // Any fence line that names a runnable language counts, whatever surrounds it: indented, under list items,
+  // in quotes, longer than three marks, with attributes after the language.
   const runnable = [
     "1. Build:\n   ```bash\n   make\n   ```\n",
     "Steps:\n\n- Install:\n\n      ```sh\n      npm ci\n      ```\n",
     "1. ```bash\n   make\n   ```\n",
     "> ```python\n> print(1)\n> ```\n",
+    "1. > ```bash\n   > make\n   > ```\n",
     "````bash\nmake\n````\n",
     "~~~~ bash\nmake\n~~~~\n",
     "```bash title=\"build.sh\" {linenos}\nmake\n```\n",
+    "```{.bash}\nmake\n```\n",
+    "```bash:install.sh\nmake\n```\n",
+    "```js{2}\nrun()\n```\n",
+    "```sh,ignore\nmake\n```\n",
     "```text\n```\n\n```markdown\nnot this\n```\n\nThen:\n```node\nrun()\n```\n",
-    // a shorter or different fence inside a block does not close it, so the next fence still opens one
     "````markdown\n```\n~~~\n````\n\n```bash\nmake\n```\n",
+    // Ways to make a CommonMark reader lose track of which fences open and close a block. None of them
+    // hides the runnable block here, because no line's meaning depends on what came before it.
+    "    ```markdown\nindented code, not a fence\n\n```bash\nmake\n```\n",
+    "> ```markdown\n> quoted\n\n```bash\nmake\n```\n",
+    "- ```markdown\n  in a list item\n\n```bash\nmake\n```\n",
+    "<!--\n```markdown\n-->\n```bash\nmake\n```\n",
+    "```markdown\n> ```\n```bash\nmake\n```\n",
+    // CommonMark shows these as text inside a markdown block, but they still count: a false positive
+    // costs one approval, a false negative skips it.
+    "````markdown\n```bash\nmake\n```\n````\n",
+    "~~~text\n```bash\n~~~\n",
+    // a bare fence that does not directly close a block opens one with no language, which may be run
+    "<!--\n```text\n-->\n```\n```\nmake\n```\n",
   ];
   for (const s of runnable) assert.ok(hasExecutableSteps(s), s);
   const notRunnable = [
     "  ```markdown\n  # Title\n  ```\n",
-    "````markdown\n```bash\nmake\n```\n````\n",
-    "~~~text\n```bash\n~~~\n",
+    "1. ```markdown\n   # Title\n   ```\n",
+    "> ~~~~text\n> notes\n> ~~~~\n",
     "Use ```bash``` inline for emphasis.\n",
   ];
   for (const s of notRunnable) assert.ok(!hasExecutableSteps(s), s);

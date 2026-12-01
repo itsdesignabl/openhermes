@@ -44,24 +44,32 @@ const EXEC_LANGS = /^(sh|bash|zsh|shell|console|powershell|pwsh|ps1|cmd|bat|batc
 /** A skill "has executable steps" when it carries code blocks to run or tells the agent to run commands. */
 export function hasExecutableSteps(body: string): boolean {
   if (/\brun_command\b/.test(body)) return true;
-  // Fences as CommonMark reads them: three or more backticks or tildes, and a block is closed only by a
-  // fence of the same character that is at least as long. Any indent is accepted, and so is a list marker
-  // or quote in front, because skills usually put their commands under numbered steps.
-  let open: { char: string; length: number } | null = null;
+  // This decides whether a skill can be saved without asking, so it errs towards "yes": a false positive
+  // costs one approval, a false negative skips it. It does not follow CommonMark's nesting, which an
+  // author can steer with indents, containers or HTML comments. Any line that looks like a fence opener,
+  // with any indent and any mix of quote and list markers in front, counts if it names a runnable language.
+  // The one structural rule is that a bare fence line directly after a non-runnable opener of the same
+  // character and quote depth closes that block; any other bare fence opens a block with no language,
+  // which may be run.
+  let pending: { prefix: string; char: string; length: number } | null = null;
   for (const line of body.split("\n")) {
-    const m = /^[ \t>]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*(`{3,}|~{3,})(.*)$/.exec(line);
+    const m = /^([ \t]*(?:(?:>|[-*+]|\d{1,9}[.)])[ \t]*)*)(`{3,}|~{3,})(.*)$/.exec(line);
     if (!m) continue;
-    const marks = m[1]!;
-    const info = m[2]!.trim();
-    if (open) {
-      if (marks[0] === open.char && marks.length >= open.length && !info) open = null;
+    // Only the quote markers are compared: "1. ```text" is closed by "   ```", and "> ```text" by "> ```".
+    const prefix = m[1]!.replace(/[-*+]|\d{1,9}[.)]/g, (x) => " ".repeat(x.length)).replace(/[ \t]+$/, "");
+    const marks = m[2]!;
+    const info = m[3]!.trim();
+    // The language is the start of the info string: "bash", "{.bash}", "bash:install.sh", "js{2}", "sh,ignore".
+    const lang = /^[\w+-]*/.exec(info.replace(/^\{?\.?/, ""))![0];
+    const after = info.replace(/^\{?\.?/, "").slice(lang.length);
+    // "```bash``` inline" is inline code: a backtick fence cannot have a backtick after its language.
+    if (marks[0] === "`" && after.includes("`")) continue;
+    if (!info && pending && pending.prefix === prefix && pending.char === marks[0] && marks.length >= pending.length) {
+      pending = null;
       continue;
     }
-    // A backtick fence cannot have a backtick in its info string; such a line is inline code, not a fence.
-    if (marks[0] === "`" && info.includes("`")) continue;
-    open = { char: marks[0]!, length: marks.length };
-    // The first word of the info string is the language; the rest are attributes such as a title.
-    if (EXEC_LANGS.test(info.split(/\s+/)[0] ?? "")) return true;
+    if (EXEC_LANGS.test(lang)) return true;
+    pending = { prefix, char: marks[0]!, length: marks.length };
   }
   return false;
 }

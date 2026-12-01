@@ -334,14 +334,16 @@ export class App {
    * start as the default agent, with that agent's prompt and tools.
    */
   newSession(key: string = this.defaultAgent + LOCAL_SUFFIX, agent?: string): void {
-    const session = this.conversation(key, agent);
+    // Loaded with what was saved, so turns not reviewed before a restart are still reviewed now.
+    const session = this.conversation(key, agent, true);
+    // the review takes its own copy of the messages, so clearing them right after loses nothing
     this.learner.beforeReset(session);
-    if (agent && session.agentName !== agent) {
-      // The new conversation belongs to the agent asked for. The old one keeps its own agent for its review.
-      this.sessions.set(key, new Session(this.home, key, agent));
-      return;
-    }
     session.reset();
+    if (agent && session.agentName !== agent) {
+      // The new conversation belongs to the agent asked for. The old one is cleared above, so nothing
+      // still holding it (a summary queued after its last turn) can save its turns back under this key.
+      this.sessions.set(key, new Session(this.home, key, agent));
+    }
   }
 
   /** Starts a conversation afresh once the turn running in it, if any, has finished. */

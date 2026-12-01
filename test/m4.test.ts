@@ -229,6 +229,30 @@ test("import vault --dry-run says what would be copied and changes nothing", asy
   }
 });
 
+test("import vault: a linked folder imports what it points to, and a folder holding the home is refused", { skip: process.platform === "win32" ? "uses a symlink to a folder" : false }, () => {
+  const { home, outside, cleanup } = tempHome();
+  try {
+    const real = path.join(outside, "real-notes");
+    w(path.join(real, "a.md"), "# A\n");
+    w(path.join(real, "b.md"), "# B\n");
+    const link = path.join(outside, "notes-link");
+    fs.symlinkSync(real, link);
+    // the dry run and the real import agree, and both follow the link
+    assert.equal(importVault(home, link, { dryRun: true }).files, 2);
+    const r = importVault(home, link);
+    assert.equal(r.files, 2);
+    assert.equal(fs.readFileSync(path.join(r.dest, "a.md"), "utf8"), "# A\n");
+    // a leftover note from an earlier copy of the same name is not overwritten
+    fs.rmSync(r.dest, { recursive: true });
+    const again = importVault(home, link, { dryRun: true });
+    assert.notEqual(again.dest, r.dest, "the name whose source note is still there is not reused");
+    // a folder that holds the home folder would copy the vault into itself
+    assert.throws(() => importVault(home, path.dirname(home.root), { dryRun: true }), /contains the OpenHermes home folder/);
+  } finally {
+    cleanup();
+  }
+});
+
 // ---------- tool servers (MCP) ----------
 
 const MCP_STDIO = `

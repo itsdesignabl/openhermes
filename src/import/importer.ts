@@ -277,36 +277,41 @@ export function importAgent(home: Home, config: Config, kind: SourceKind, source
  * With dryRun, it only counts what would be copied and where, and writes nothing.
  */
 export function importVault(home: Home, sourceDir: string, opts: { dryRun?: boolean } = {}): { dest: string; files: number } {
-  const source = path.resolve(sourceDir);
-  if (!fs.existsSync(source) || !fs.statSync(source).isDirectory()) throw new Error(`${sourceDir} is not a folder.`);
+  if (!fs.existsSync(sourceDir) || !fs.statSync(sourceDir).isDirectory()) throw new Error(`${sourceDir} is not a folder.`);
+  // A link to a folder imports the folder it points to, in a dry run and for real alike.
+  const source = fs.realpathSync(path.resolve(sourceDir));
   if (home.isInside(source)) throw new Error("That folder is already inside the OpenHermes home folder.");
-  let dest = path.join(home.vault, "Imports", path.basename(source));
-  for (let i = 2; fs.existsSync(dest); i++) dest = path.join(home.vault, "Imports", `${path.basename(source)}-${i}`);
+  const root = fs.realpathSync(home.root);
+  if (root.startsWith(source + path.sep)) throw new Error("That folder contains the OpenHermes home folder. Import a folder beside it instead.");
+  const name = path.basename(source);
+  let dest = path.join(home.vault, "Imports", name);
+  // the note recording where a copy came from is taken too, even when its folder was removed
+  for (let i = 2; fs.existsSync(dest) || fs.existsSync(`${dest}.source.md`); i++) dest = path.join(home.vault, "Imports", `${name}-${i}`);
   home.resolveInside(dest);
-  let files = 0;
-  let bytes = 0;
+  // settings, history and trash of the other vault are not notes; links could point anywhere
   const keep = (s: string) => {
     const st = fs.lstatSync(s);
-    // settings, history and trash of the other vault are not notes; links could point anywhere
-    if (st.isSymbolicLink() || (s !== source && path.basename(s).startsWith("."))) return false;
-    if (st.isFile()) {
-      files++;
-      bytes += st.size;
-      if (files > 50_000 || bytes > 2 * 1024 ** 3) throw new Error("The folder is larger than 50,000 files or 2 GB. Import a part of it.");
-    }
-    return true;
+    return !st.isSymbolicLink() && (s === source || !path.basename(s).startsWith("."));
   };
-  if (opts.dryRun) {
-    // the same walk the copy makes, so the count and the size limit match a real import
-    const walk = (dir: string): void => {
-      for (const name of fs.readdirSync(dir)) {
-        const s = path.join(dir, name);
-        if (keep(s) && fs.lstatSync(s).isDirectory()) walk(s);
+  // Counted before anything is copied, so a folder over the limit leaves no partial copy behind,
+  // and a dry run reports exactly what a real import would copy.
+  let files = 0;
+  let bytes = 0;
+  const walk = (dir: string): void => {
+    for (const entry of fs.readdirSync(dir)) {
+      const s = path.join(dir, entry);
+      if (!keep(s)) continue;
+      const st = fs.lstatSync(s);
+      if (st.isDirectory()) walk(s);
+      else if (st.isFile()) {
+        files++;
+        bytes += st.size;
+        if (files > 50_000 || bytes > 2 * 1024 ** 3) throw new Error("The folder is larger than 50,000 files or 2 GB. Import a part of it.");
       }
-    };
-    walk(source);
-    return { dest, files };
-  }
+    }
+  };
+  walk(source);
+  if (opts.dryRun) return { dest, files };
   fs.cpSync(source, dest, { recursive: true, filter: keep });
   writeAtomic(`${dest}.source.md`, formatNote({ imported_from: source, imported_at: new Date().toISOString(), files }, `Copy of \`${source}\`. The original was not changed, and later changes to it do not appear here.\n`));
   return { dest, files };

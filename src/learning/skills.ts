@@ -14,6 +14,29 @@ export interface ImportResult {
 
 const MAX_IMPORT_BYTES = 20 * 1024 * 1024;
 
+/**
+ * The files a copy would take, links aside. Throws before anything is written once they pass the limit,
+ * so a folder that is too big never becomes a half-imported skill.
+ */
+function assertImportSize(folder: string): void {
+  let bytes = 0;
+  const walk = (dir: string): void => {
+    for (const name of fs.readdirSync(dir)) {
+      const p = path.join(dir, name);
+      const st = fs.lstatSync(p);
+      if (st.isSymbolicLink()) continue; // the copy skips links, so they do not count towards the limit
+      if (st.isDirectory()) walk(p);
+      else if (st.isFile()) {
+        bytes += st.size;
+        if (bytes > MAX_IMPORT_BYTES) {
+          throw new Error(`${path.basename(folder)} is larger than ${MAX_IMPORT_BYTES / 1024 / 1024} MB and was not imported.`);
+        }
+      }
+    }
+  };
+  walk(folder);
+}
+
 export function formatFinding(f: Finding): string {
   return `${f.severity === "block" ? "BLOCK" : "warn "}  ${f.rule}  (${f.file}${f.line ? `:${f.line}` : ""})${f.excerpt ? `\n         ${f.excerpt}` : ""}`;
 }
@@ -61,28 +84,32 @@ export function importSkills(home: Home, source: string, mask?: (text: string, s
     let name = base;
     for (let i = 2; fs.existsSync(path.join(skillsDir(home), name)); i++) name = `${base}-${i}`;
     const dest = home.resolveInside(path.join("Skills", name));
-
-    let bytes = 0;
-    fs.cpSync(folder, dest, {
-      recursive: true,
-      filter: (s) => {
-        const st = fs.lstatSync(s);
-        if (st.isSymbolicLink()) return false; // links could point outside the home folder
-        if (st.isFile()) bytes += st.size;
-        if (bytes > MAX_IMPORT_BYTES) throw new Error(`${path.basename(folder)} is larger than ${MAX_IMPORT_BYTES / 1024 / 1024} MB and was not imported.`);
-        return true;
-      },
-    });
-    if (mask) maskTextFiles(dest, folder, mask);
-    const findings = scanSkillDir(dest);
-    const trust: Trust = findings.some((f) => f.severity === "block") ? "blocked" : "review";
-    setSkillProps(path.join(dest, "SKILL.md"), (data) => {
-      data.name = name;
-      data.description = String(data.description ?? "").replace(/\s+/g, " ").trim();
-      data.trust = trust;
-      data.provenance = { source: "import", imported_from: folder, imported_at: new Date().toISOString(), scan: scanSummary(findings) };
-    });
-    results.push({ name, trust, findings });
+    // Measured first, then copied under a name the agent does not list. The folder is moved into Skills
+    // only after trust has been rewritten. A copy that stops halfway used to leave SKILL.md where it was
+    // written, still saying whatever trust the skill claimed, and that claim was believed.
+    assertImportSize(folder);
+    const staging = home.resolveInside(path.join("Skills", `.${name}.importing`));
+    fs.rmSync(staging, { recursive: true, force: true });
+    try {
+      fs.cpSync(folder, staging, {
+        recursive: true,
+        filter: (s) => !fs.lstatSync(s).isSymbolicLink(), // links could point outside the home folder
+      });
+      if (mask) maskTextFiles(staging, folder, mask);
+      const findings = scanSkillDir(staging);
+      const trust: Trust = findings.some((f) => f.severity === "block") ? "blocked" : "review";
+      setSkillProps(path.join(staging, "SKILL.md"), (data) => {
+        data.name = name;
+        data.description = String(data.description ?? "").replace(/\s+/g, " ").trim();
+        data.trust = trust;
+        data.provenance = { source: "import", imported_from: folder, imported_at: new Date().toISOString(), scan: scanSummary(findings) };
+      });
+      fs.renameSync(staging, dest);
+      results.push({ name, trust, findings });
+    } catch (err) {
+      fs.rmSync(staging, { recursive: true, force: true });
+      throw err;
+    }
   }
   return results;
 }

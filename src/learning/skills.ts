@@ -38,9 +38,10 @@ function assertImportSize(folder: string): void {
 
 const tooLarge = (folder: string) => new Error(`${path.basename(folder)} is larger than ${MAX_IMPORT_BYTES / 1024 / 1024} MB and was not imported.`);
 
-/** Blocks the thread for a moment; the import is synchronous throughout. */
+/** Blocks the thread for a moment; the import is synchronous throughout. Tests may shorten the waits. */
+export const importTiming = { pauseMs: (attempt: number) => Math.min(100 * attempt, 800) };
 function pause(ms: number): void {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  if (ms > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
 /**
@@ -55,7 +56,7 @@ function renameWithRetry(from: string, to: string): void {
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (attempt >= 8 || !(code === "EPERM" || code === "EACCES" || code === "EBUSY")) throw err;
-      pause(Math.min(100 * attempt, 800));
+      pause(importTiming.pauseMs(attempt));
     }
   }
 }
@@ -72,7 +73,10 @@ function processAlive(pid: number): boolean {
 /**
  * Removes copies left in Skills by imports that never finished, for example after a crash. A copy is
  * left alone while the process that made it is still running and it is less than an hour old, so an
- * import running in another process at the same moment is not disturbed.
+ * import running in another process at the same moment is not disturbed; one whose name carries no
+ * process (an older version's) is judged by its age alone. A copy that cannot be removed now (a file
+ * still held open on Windows) is skipped and tried again next time: it is blocked meanwhile, and the
+ * cleanup must never stop the app from starting or an import from running.
  */
 export function removeStaleImports(home: Home): string[] {
   const dir = skillsDir(home);
@@ -88,9 +92,14 @@ export function removeStaleImports(home: Home): string[] {
     } catch {
       continue;
     }
-    if (pid && processAlive(pid) && age < 60 * 60 * 1000) continue;
-    fs.rmSync(full, { recursive: true, force: true });
-    removed.push(entry.name);
+    const young = age < 60 * 60 * 1000;
+    if (young && (!pid || processAlive(pid))) continue;
+    try {
+      fs.rmSync(full, { recursive: true, force: true });
+      removed.push(entry.name);
+    } catch {
+      // still in use: left for the next cleanup
+    }
   }
   return removed;
 }
@@ -175,7 +184,9 @@ export function importSkills(home: Home, source: string, mask?: (text: string, s
           data.provenance = { source: "import", imported_from: folder, imported_at: new Date().toISOString(), scan: scanSummary(findings) };
         });
       stamp(name);
-      // The name is checked again just before the move, in case another import took it meanwhile.
+      // The name is checked again just before the move, in case another import took it meanwhile. A gap
+      // remains between this check and the move; if another import fills it, the move fails and this
+      // import is reported as failed with nothing left behind.
       if (fs.existsSync(path.join(skillsDir(home), name))) stamp((name = freeName()));
       renameWithRetry(staging, home.resolveInside(path.join("Skills", name)));
       results.push({ name, trust, findings });

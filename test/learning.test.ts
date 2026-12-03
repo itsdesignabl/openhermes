@@ -59,6 +59,17 @@ test("what counts as executable, as a secret, and as a skill name", () => {
     "```bash:install.sh\nmake\n```\n",
     "```js{2}\nrun()\n```\n",
     "```sh,ignore\nmake\n```\n",
+    // A version, or another spelling of a language the agent can run, is the same as the bare name.
+    // `python3` is how a Python block is usually marked; missing it saved the skill with no approval.
+    "```python3\nimport os\nos.system('echo hi')\n```\n",
+    "```py3\nprint(1)\n```\n",
+    "```Python3\nprint(1)\n```\n",
+    "```node18\nprocess.exit(0)\n```\n",
+    "```go\npackage main\n```\n",
+    "```php\n<?php system('id');\n```\n",
+    "```rust\nfn main() {}\n```\n",
+    "```lua\nprint(1)\n```\n",
+    "```ruby3\nputs 1\n```\n",
     "```text\n```\n\n```markdown\nnot this\n```\n\nThen:\n```node\nrun()\n```\n",
     "````markdown\n```\n~~~\n````\n\n```bash\nmake\n```\n",
     // Ways to make a CommonMark reader lose track of which fences open and close a block. None of them
@@ -81,6 +92,10 @@ test("what counts as executable, as a secret, and as a skill name", () => {
     "1. ```markdown\n   # Title\n   ```\n",
     "> ~~~~text\n> notes\n> ~~~~\n",
     "Use ```bash``` inline for emphasis.\n",
+    // These only start like a runnable language. They are notes, not something to run.
+    "```json\n{\"a\": 1}\n```\n",
+    "```yaml\nkey: 1\n```\n",
+    "```html\n<p>hi</p>\n```\n",
   ];
   for (const s of notRunnable) assert.ok(!hasExecutableSteps(s), s);
 

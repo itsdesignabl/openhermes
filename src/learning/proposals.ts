@@ -39,7 +39,13 @@ function safeFileName(name: string): string {
   return name.replace(/[\\/:*?"<>|\x00-\x1f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 80);
 }
 
-const EXEC_LANGS = /^(sh|bash|zsh|shell|console|powershell|pwsh|ps1|cmd|bat|batch|python|py|js|javascript|ts|node|ruby|perl)?$/i;
+/**
+ * A fence language the agent may be told to run. A version on the name still counts (`python3`,
+ * `node18`, `py3`): the block is the same language. The whole group is optional, so a fence that
+ * names no language still counts, since an unlabelled block may be run. A name that merely starts
+ * like one of these (`json`, `markdown`) does not.
+ */
+const EXEC_LANGS = /^(?:sh|bash|zsh|ksh|fish|shell|console|powershell|pwsh|ps1|cmd|bat|batch|python|py|javascript|jsx|js|typescript|tsx|ts|nodejs|node|ruby|rb|perl|pl|php|golang|go|rust|rs|lua|awk)?\d*$/i;
 
 /** A skill "has executable steps" when it carries code blocks to run or tells the agent to run commands. */
 export function hasExecutableSteps(body: string): boolean {

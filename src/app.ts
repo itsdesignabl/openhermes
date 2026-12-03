@@ -2,6 +2,7 @@ import path from "node:path";
 import { buildSystemPrompt } from "./agent/context.js";
 import { Calibration, contextBudget, conversationSize, type ContextBudget } from "./agent/budget.js";
 import { runTurn, toolSpecs, type TurnResult } from "./agent/loop.js";
+import { removeStaleImports } from "./learning/skills.js";
 import { renderTranscript } from "./learning/reflect.js";
 import { historyToKeep, recentHistory, Session } from "./agent/session.js";
 import { Bus } from "./kernel/bus.js";
@@ -157,6 +158,8 @@ export class App {
     app.history = new VaultHistory(home.vault);
     await app.history.init();
     app.learner = new Learner(app);
+    // copies left by skill imports that never finished, for example after a crash
+    for (const name of removeStaleImports(home)) void app.bus.emit("log", { level: "info", message: `Removed an unfinished skill import: Skills/${name}` });
     if (app.config.backend.type === "auto") {
       await app.probeSandbox();
       if (app.sandbox.choice === "local") void app.bus.emit("log", { level: "warn", message: UNSANDBOXED_WARNING });

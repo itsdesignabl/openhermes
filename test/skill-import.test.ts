@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { mock, test } from "node:test";
-import { importSkills } from "../src/learning/skills.js";
+import { effectiveTrust } from "../src/learning/scanner.js";
+import { importSkills, removeStaleImports } from "../src/learning/skills.js";
+import { parseNote } from "../src/vault/frontmatter.js";
 import { tempHome } from "./helpers.js";
 
 function writeSkill(dir: string): void {
@@ -39,6 +41,126 @@ test("a skill import that stops short leaves nothing the agent would trust", () 
     }
     assert.deepEqual(leftBehind(), [], "a copy that stops halfway is removed, trust and all");
   } finally {
+    cleanup();
+  }
+});
+
+const skillsOf = (home: { vault: string }) => path.join(home.vault, "Skills");
+const staging = (home: { vault: string }) => (fs.existsSync(skillsOf(home)) ? fs.readdirSync(skillsOf(home)) : []).filter((n) => n.endsWith(".importing"));
+const errno = (code: string) => Object.assign(new Error(`${code}: operation not permitted, rename`), { code });
+
+test("a successful import lands under its name, under review, with nothing left half-copied", () => {
+  const { home, outside, cleanup } = tempHome();
+  try {
+    const src = path.join(outside, "ok");
+    writeSkill(src);
+    const [r] = importSkills(home, src);
+    assert.equal(r!.name, "evil");
+    const note = parseNote<any>(fs.readFileSync(path.join(skillsOf(home), "evil", "SKILL.md"), "utf8"));
+    assert.equal(note.data.trust, "review");
+    assert.equal(note.data.provenance.source, "import");
+    assert.deepEqual(staging(home), []);
+  } finally {
+    cleanup();
+  }
+});
+
+test("a rename Windows refuses for a moment is tried again; one that keeps failing leaves nothing behind", () => {
+  const { home, outside, cleanup } = tempHome();
+  const real = fs.renameSync;
+  try {
+    const src = path.join(outside, "s");
+    writeSkill(src);
+    let refusals = 2;
+    mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      if (String(from).endsWith(".importing") && refusals-- > 0) throw errno("EPERM");
+      return real(from, to);
+    });
+    const [r] = importSkills(home, src);
+    assert.equal(r!.name, "evil", "imported after two refusals");
+    mock.restoreAll();
+
+    mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      if (String(from).endsWith(".importing")) throw errno("EBUSY");
+      return real(from, to);
+    });
+    assert.throws(() => importSkills(home, src), /EBUSY/);
+    assert.deepEqual(staging(home), [], "the copy is removed when the move never works");
+    assert.ok(!fs.existsSync(path.join(skillsOf(home), "evil-2")));
+  } finally {
+    mock.restoreAll();
+    cleanup();
+  }
+});
+
+test("a failure after the copy removes the copy too", () => {
+  const { home, outside, cleanup } = tempHome();
+  try {
+    const src = path.join(outside, "s");
+    writeSkill(src);
+    assert.throws(() => importSkills(home, src, () => { throw new Error("masking failed"); }), /masking failed/);
+    assert.deepEqual(staging(home), []);
+    assert.ok(!fs.existsSync(path.join(skillsOf(home), "evil")));
+  } finally {
+    cleanup();
+  }
+});
+
+test("a copy left by an import that never finished is never trusted, and is cleared once its process is gone", () => {
+  const { home, cleanup } = tempHome();
+  try {
+    // As after a crash: the source's SKILL.md, claiming to be trusted, in a folder that was never moved.
+    const dead = path.join(skillsOf(home), ".evil.999999999-0a0b0c0d.importing");
+    writeSkill(dead);
+    assert.equal(effectiveTrust(path.join(dead, "SKILL.md")), "blocked");
+    // One being written right now by this (running) process is left alone.
+    const live = path.join(skillsOf(home), `.other.${process.pid}-1a2b3c4d.importing`);
+    writeSkill(live);
+    assert.deepEqual(removeStaleImports(home), [".evil.999999999-0a0b0c0d.importing"]);
+    assert.ok(!fs.existsSync(dead));
+    assert.ok(fs.existsSync(live));
+  } finally {
+    cleanup();
+  }
+});
+
+test("an import does not disturb another one of the same skill, and takes the next free name if its own is taken meanwhile", () => {
+  const { home, outside, cleanup } = tempHome();
+  try {
+    const src = path.join(outside, "s");
+    writeSkill(src);
+    // another import of the same skill, still being copied by a running process
+    const other = path.join(skillsOf(home), `.evil.${process.pid}-feedface.importing`);
+    writeSkill(other);
+    // ...and that finishes first, taking the name while this one is copying
+    const [r] = importSkills(home, src, (text) => {
+      fs.mkdirSync(path.join(skillsOf(home), "evil"), { recursive: true });
+      return text;
+    });
+    assert.equal(r!.name, "evil-2");
+    assert.equal(parseNote<any>(fs.readFileSync(path.join(skillsOf(home), "evil-2", "SKILL.md"), "utf8")).data.name, "evil-2");
+    assert.ok(fs.existsSync(other), "the other import's copy is left alone");
+  } finally {
+    cleanup();
+  }
+});
+
+test("a source that grows past the limit while it is copied is still refused", () => {
+  const { home, outside, cleanup } = tempHome();
+  const real = fs.cpSync;
+  try {
+    const src = path.join(outside, "s");
+    writeSkill(src);
+    const grows = path.join(src, "data.bin");
+    fs.writeFileSync(grows, "x");
+    mock.method(fs, "cpSync", (...args: Parameters<typeof fs.cpSync>) => {
+      fs.truncateSync(grows, 21 * 1024 * 1024); // grows after it was measured
+      return real(...args);
+    });
+    assert.throws(() => importSkills(home, src), /larger than 20 MB/);
+    assert.deepEqual(staging(home), []);
+  } finally {
+    mock.restoreAll();
     cleanup();
   }
 });

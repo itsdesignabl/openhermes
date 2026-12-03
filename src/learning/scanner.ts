@@ -160,6 +160,11 @@ export function readSkillNote(file: string): SkillNote {
  * How far a skill is trusted right now. A skill you wrote yourself is trusted. An imported skill
  * is trusted only while it is exactly what you approved; any later change puts it back under review.
  */
+/** The folder an import copies into before it is moved into Skills: `.<name>.<pid>-<random>.importing`. */
+export function isStagingFolder(name: string): boolean {
+  return name.startsWith(".") && name.endsWith(".importing");
+}
+
 export function effectiveTrust(skillFile: string): Trust {
   let data: Record<string, any>;
   try {
@@ -168,6 +173,9 @@ export function effectiveTrust(skillFile: string): Trust {
     return "review";
   }
   if (data.trust === "blocked") return "blocked";
+  // An import still being copied, or one cut off by a crash, has not had its trust rewritten yet:
+  // whatever its SKILL.md claims is the source's own claim.
+  if (isStagingFolder(path.basename(path.dirname(skillFile)))) return "blocked";
   if (data.provenance?.source !== "import") return data.trust === "review" ? "review" : "trusted";
   if (data.trust !== "trusted") return "review";
   return data.provenance.approved_hash === skillTreeHash(path.dirname(skillFile)) ? "trusted" : "review";

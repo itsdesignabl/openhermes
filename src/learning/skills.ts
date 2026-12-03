@@ -1,10 +1,11 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { Home } from "../kernel/home.js";
 import { writeAtomic } from "../tools/builtin.js";
 import { formatNote, parseNote } from "../vault/frontmatter.js";
 import { skillSlug } from "./proposals.js";
-import { effectiveTrust, scanSkillDir, skillTreeHash, type Finding, type Trust } from "./scanner.js";
+import { effectiveTrust, isStagingFolder, scanSkillDir, skillTreeHash, type Finding, type Trust } from "./scanner.js";
 
 export interface ImportResult {
   name: string;
@@ -28,13 +29,70 @@ function assertImportSize(folder: string): void {
       if (st.isDirectory()) walk(p);
       else if (st.isFile()) {
         bytes += st.size;
-        if (bytes > MAX_IMPORT_BYTES) {
-          throw new Error(`${path.basename(folder)} is larger than ${MAX_IMPORT_BYTES / 1024 / 1024} MB and was not imported.`);
-        }
+        if (bytes > MAX_IMPORT_BYTES) throw tooLarge(folder);
       }
     }
   };
   walk(folder);
+}
+
+const tooLarge = (folder: string) => new Error(`${path.basename(folder)} is larger than ${MAX_IMPORT_BYTES / 1024 / 1024} MB and was not imported.`);
+
+/** Blocks the thread for a moment; the import is synchronous throughout. */
+function pause(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
+ * Moves the finished copy into place. On Windows, antivirus and the search indexer often hold files
+ * that were just written for a moment, and the rename is refused while they do; it is tried again
+ * for a few seconds before the import gives up.
+ */
+function renameWithRetry(from: string, to: string): void {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return fs.renameSync(from, to);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (attempt >= 8 || !(code === "EPERM" || code === "EACCES" || code === "EBUSY")) throw err;
+      pause(Math.min(100 * attempt, 800));
+    }
+  }
+}
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM"; // exists, owned by someone else
+  }
+}
+
+/**
+ * Removes copies left in Skills by imports that never finished, for example after a crash. A copy is
+ * left alone while the process that made it is still running and it is less than an hour old, so an
+ * import running in another process at the same moment is not disturbed.
+ */
+export function removeStaleImports(home: Home): string[] {
+  const dir = skillsDir(home);
+  if (!fs.existsSync(dir)) return [];
+  const removed: string[] = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (!isStagingFolder(entry.name)) continue;
+    const full = path.join(dir, entry.name);
+    const pid = Number(/\.(\d+)-[0-9a-f]+\.importing$/.exec(entry.name)?.[1]);
+    let age = Infinity;
+    try {
+      age = Date.now() - fs.lstatSync(full).mtimeMs;
+    } catch {
+      continue;
+    }
+    if (pid && processAlive(pid) && age < 60 * 60 * 1000) continue;
+    fs.rmSync(full, { recursive: true, force: true });
+    removed.push(entry.name);
+  }
+  return removed;
 }
 
 export function formatFinding(f: Finding): string {
@@ -77,34 +135,49 @@ export function importSkills(home: Home, source: string, mask?: (text: string, s
   if (!fs.existsSync(src) || !fs.statSync(src).isDirectory()) throw new Error(`${source} is not a folder.`);
   const folders = findSkillFolders(src);
   if (!folders.length) throw new Error(`No SKILL.md found in ${source} or its subfolders.`);
+  removeStaleImports(home);
   const results: ImportResult[] = [];
   for (const folder of folders) {
     const original = parseNote<Record<string, any>>(fs.readFileSync(path.join(folder, "SKILL.md"), "utf8"));
     const base = skillSlug(String(original.data.name ?? path.basename(folder))) || "imported-skill";
-    let name = base;
-    for (let i = 2; fs.existsSync(path.join(skillsDir(home), name)); i++) name = `${base}-${i}`;
-    const dest = home.resolveInside(path.join("Skills", name));
+    const freeName = () => {
+      let n = base;
+      for (let i = 2; fs.existsSync(path.join(skillsDir(home), n)); i++) n = `${base}-${i}`;
+      return n;
+    };
+    let name = freeName();
     // Measured first, then copied under a name the agent does not list. The folder is moved into Skills
     // only after trust has been rewritten. A copy that stops halfway used to leave SKILL.md where it was
     // written, still saying whatever trust the skill claimed, and that claim was believed.
     assertImportSize(folder);
-    const staging = home.resolveInside(path.join("Skills", `.${name}.importing`));
-    fs.rmSync(staging, { recursive: true, force: true });
+    // Each import copies into a folder of its own, so two imports of the same skill at once cannot meet.
+    const staging = home.resolveInside(path.join("Skills", `.${name}.${process.pid}-${crypto.randomBytes(4).toString("hex")}.importing`));
     try {
+      // The size is counted again while copying: the source may have grown since it was measured.
+      let bytes = 0;
       fs.cpSync(folder, staging, {
         recursive: true,
-        filter: (s) => !fs.lstatSync(s).isSymbolicLink(), // links could point outside the home folder
+        filter: (s) => {
+          const st = fs.lstatSync(s);
+          if (st.isSymbolicLink()) return false; // links could point outside the home folder
+          if (st.isFile() && (bytes += st.size) > MAX_IMPORT_BYTES) throw tooLarge(folder);
+          return true;
+        },
       });
       if (mask) maskTextFiles(staging, folder, mask);
       const findings = scanSkillDir(staging);
       const trust: Trust = findings.some((f) => f.severity === "block") ? "blocked" : "review";
-      setSkillProps(path.join(staging, "SKILL.md"), (data) => {
-        data.name = name;
-        data.description = String(data.description ?? "").replace(/\s+/g, " ").trim();
-        data.trust = trust;
-        data.provenance = { source: "import", imported_from: folder, imported_at: new Date().toISOString(), scan: scanSummary(findings) };
-      });
-      fs.renameSync(staging, dest);
+      const stamp = (n: string) =>
+        setSkillProps(path.join(staging, "SKILL.md"), (data) => {
+          data.name = n;
+          data.description = String(data.description ?? "").replace(/\s+/g, " ").trim();
+          data.trust = trust;
+          data.provenance = { source: "import", imported_from: folder, imported_at: new Date().toISOString(), scan: scanSummary(findings) };
+        });
+      stamp(name);
+      // The name is checked again just before the move, in case another import took it meanwhile.
+      if (fs.existsSync(path.join(skillsDir(home), name))) stamp((name = freeName()));
+      renameWithRetry(staging, home.resolveInside(path.join("Skills", name)));
       results.push({ name, trust, findings });
     } catch (err) {
       fs.rmSync(staging, { recursive: true, force: true });

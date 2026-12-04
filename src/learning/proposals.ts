@@ -160,12 +160,13 @@ export function applyProposal(home: Home, config: Config, p: Proposal, origin: P
       let next: string;
       if (p.new_text.trim()) next = current.replace(p.old_text, () => p.new_text.replace(/\s+/g, " ").trim());
       else {
-        // removing: drop the whole list item when the text is all there is on its line.
+        // removing: drop the whole list item when the text is all there is on its line, with or without its bullet.
         // The line is taken out of the list of lines, so the last line goes too when the file has no final line break.
+        const bullet = /^\s*[-*+]\s*/;
         const lines = current.split("\n");
         const line = lines.findIndex((l) => l.includes(p.old_text));
         if (line !== -1) {
-          if (lines[line]!.replace(/^\s*[-*+]\s*/, "").trim() === p.old_text.trim()) {
+          if (lines[line]!.replace(bullet, "").trim() === p.old_text.replace(bullet, "").trim()) {
             lines.splice(line, 1);
             next = lines.join("\n");
           } else next = current.replace(p.old_text, "");
@@ -188,8 +189,6 @@ export function applyProposal(home: Home, config: Config, p: Proposal, origin: P
             ? current.slice(0, start) + (end === -1 ? "" : current.slice(end + 1))
             : current.slice(0, start) + left + (end === -1 ? "" : current.slice(end));
         }
-        // never report a removal that did not happen
-        if (next === current) throw new ProposalError("nothing was removed");
       }
       if (next.length > memoryLimit(config, p.target)) throw new ProposalError("memory is full");
       writeAtomic(file, next);

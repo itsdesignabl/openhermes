@@ -484,12 +484,20 @@ test("review can correct or remove a remembered fact and improve an existing ski
   );
 });
 
-test("forgetting the last entry of a file without a final line break removes it", async () => {
+test("forgetting the last entry of a file without a final line break removes it, also when given with its bullet", async () => {
+  for (const old_text of ["Has a dog named Rex", "- Has a dog named Rex"]) {
+    await withApp([], async ({ app, home }) => {
+      fs.writeFileSync(v(home, "Memory/USER.md"), "# User\n\n- Lives in Oslo\n- Has a dog named Rex");
+      const out = await app.learner.process([{ kind: "memory.replace", target: "user", old_text, new_text: "" }], { agent: "main", session: "s" });
+      assert.deepEqual([out.applied.length, out.skipped.length], [1, 0]);
+      assert.equal(read(home, "Memory/USER.md"), "# User\n\n- Lives in Oslo", old_text);
+    });
+  }
+  // an entry given with its bullet in the middle of the file leaves no empty line behind
   await withApp([], async ({ app, home }) => {
-    fs.writeFileSync(v(home, "Memory/USER.md"), "# User\n\n- Lives in Oslo\n- Has a dog named Rex");
-    const out = await app.learner.process([{ kind: "memory.replace", target: "user", old_text: "Has a dog named Rex", new_text: "" }], { agent: "main", session: "s" });
-    assert.deepEqual([out.applied.length, out.skipped.length], [1, 0]);
-    assert.equal(read(home, "Memory/USER.md"), "# User\n\n- Lives in Oslo");
+    fs.writeFileSync(v(home, "Memory/USER.md"), "- Lives in Oslo\n- Has a dog\n- Likes tea\n");
+    await app.learner.process([{ kind: "memory.replace", target: "user", old_text: "- Has a dog", new_text: "" }], { agent: "main", session: "s" });
+    assert.equal(read(home, "Memory/USER.md"), "- Lives in Oslo\n- Likes tea\n");
   });
 });
 

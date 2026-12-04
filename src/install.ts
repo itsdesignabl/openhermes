@@ -117,12 +117,14 @@ export function setAutostart(home: Home, on: boolean, o: AutostartOptions = {}):
   // There is one startup entry per user. When it starts another installation, switching this one
   // off (or uninstalling it) must not take away that installation's start at login.
   // An entry for a home folder that no longer holds an installation (deleted or moved) starts nothing
-  // and could not be removed from anywhere else, so it goes.
+  // and could not be removed from anywhere else, so it goes. The runtime folder alone is no sign of
+  // that: `update` moves it away for a moment, so only a home with neither its vault nor its data counts.
   let removedStale: string | undefined;
   if (!on) {
     const current = autostartStatus(home, o);
     if (current.enabled && !current.forThisHome) {
-      if (!current.home || fs.existsSync(path.join(current.home, "runtime"))) return current;
+      const gone = !!current.home && !["vault", "data"].some((d) => fs.existsSync(path.join(current.home, d)));
+      if (!gone) return current;
       removedStale = current.home;
     }
   }

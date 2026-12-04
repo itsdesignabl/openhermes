@@ -200,6 +200,15 @@ test("autostart off: an entry is this home's however the path is spelled, and a 
     setAutostart(dollar, true, o);
     assert.equal(setAutostart(new Home(path.join(outside, "link", "oh")), false, o).enabled, false);
 
+    // a home whose program folder is away for a moment (during an update) keeps its entry
+    const updating = new Home(path.join(outside, "updating"));
+    fs.mkdirSync(updating.vault, { recursive: true });
+    setAutostart(updating, true, o);
+    const kept = setAutostart(new Home(path.join(outside, "other")), false, o);
+    assert.equal(kept.enabled, true);
+    assert.equal(kept.removedStale, undefined);
+    assert.equal(autostartStatus(updating, o).forThisHome, true);
+
     // an entry for a home folder that was deleted is removed, and the user is told
     const gone = new Home(path.join(outside, "gone", "oh"));
     setAutostart(gone, true, o);

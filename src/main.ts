@@ -308,7 +308,7 @@ export async function main(argv: string[]): Promise<number> {
       let file = rest[0];
       if (!file) {
         const dir = path.join(home.vault, "Sessions");
-        const notes = fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.endsWith(".md") && !/(heartbeat|job)_/.test(f)).sort() : [];
+        const notes = fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.endsWith(".md") && !/(heartbeat|job)_/.test(f) && fs.statSync(path.join(dir, f)).size > 0).sort() : [];
         if (!notes.length) throw new Error("There are no saved conversations yet.");
         file = `Sessions/${notes.at(-1)}`;
       }

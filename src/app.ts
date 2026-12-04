@@ -635,6 +635,8 @@ export class App {
     await Promise.all(this.registry.externals.map((p) => p.stop().catch(() => {})));
     await Promise.all(this.registry.mcp.map((c) => c.stop().catch(() => {})));
     this.localModel.stop();
+    // notes claimed for conversations that never got a message
+    for (const session of this.sessions.values()) session.release();
     this.memory.close();
   }
 }

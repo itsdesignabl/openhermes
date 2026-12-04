@@ -17,6 +17,8 @@ export interface InboxItem {
   proposal: Proposal;
   origin: ProposalOrigin;
   created: string;
+  /** Already decided and carried out (it has a `resolved` time); only filing it under Inbox/Done is left. */
+  resolved: boolean;
 }
 
 /** The long text of a proposal lives in the note body so it can be read and edited comfortably. */
@@ -76,7 +78,7 @@ export function createInboxNote(home: Home, p: Proposal, origin: ProposalOrigin,
     "",
   ].join("\n");
   writeAtomic(file, formatNote({ type: "proposal", status: "pending", id, ...fields, agent: origin.agent, session: origin.session, created }, body));
-  return { id, file, title, status: "pending", proposal: p, origin, created };
+  return { id, file, title, status: "pending", proposal: p, origin, created, resolved: false };
 }
 
 /** Reads one Inbox note. Returns null for notes that are not proposals, or an error text for a damaged one. */
@@ -101,6 +103,7 @@ export function readInboxNote(file: string): InboxItem | string | null {
     proposal: parsed.data,
     origin: { agent: String(agent ?? "main"), session: String(session ?? "") },
     created: String(created instanceof Date ? created.toISOString() : (created ?? "")),
+    resolved: !!resolved,
   };
 }
 
@@ -121,6 +124,8 @@ export interface Resolution {
   outcome: "applied" | "rejected" | "failed";
   message: string;
   changed: string[];
+  /** Why the decided note could not be moved to Inbox/Done, when it could not. It stays in the Inbox and is moved on a later scan. */
+  unfiled?: string;
 }
 
 function setProperties(file: string, props: Record<string, unknown>): void {
@@ -145,11 +150,24 @@ export function resolveInboxItem(home: Home, config: Config, item: InboxItem, ap
     }
   }
   setProperties(item.file, { status: outcome, resolved: new Date().toISOString() });
+  let dest: string;
+  try {
+    dest = fileUnderDone(home, item.file);
+  } catch (err) {
+    // The decision is carried out and written into the note; the files it changed must still be recorded.
+    const reason = (err as Error).message;
+    return { item, outcome, message: `${message} (the note could not be moved to Inbox/Done: ${reason})`, changed: [...changed, item.file], unfiled: reason };
+  }
+  return { item, outcome, message, changed: [...changed, item.file, dest] };
+}
+
+/** Moves a decided note to Inbox/Done. Returns where it went. */
+export function fileUnderDone(home: Home, file: string): string {
   const done = path.join(inboxDir(home), "Done");
   fs.mkdirSync(done, { recursive: true });
-  const dest = path.join(done, path.basename(item.file));
-  fs.renameSync(item.file, dest);
-  return { item, outcome, message, changed: [...changed, item.file, dest] };
+  const dest = path.join(done, path.basename(file));
+  fs.renameSync(file, dest);
+  return dest;
 }
 
 /** Finds a pending item by its id or by its position in the pending list (1, 2, ...). */

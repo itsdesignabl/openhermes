@@ -49,17 +49,67 @@ export function describeVersion(v: VersionInfo): string {
 const RUN_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
 export type AutostartOptions = { name?: string; node?: string; cli?: string };
-export type AutostartState = { enabled: boolean; command: string; where: string; forThisHome: boolean };
+export type AutostartState = {
+  enabled: boolean;
+  command: string;
+  where: string;
+  /** The home folder the entry starts the gateway for, as written after --home ("" when it has none). */
+  home: string;
+  forThisHome: boolean;
+  /** Set when switching off removed an entry whose home folder no longer holds an installation. */
+  removedStale?: string;
+  /** Set when the entry reads as two different home folders and neither is clearly the right one. */
+  unsure?: boolean;
+};
 
-function autostartCommand(home: Home, o: AutostartOptions): string {
+function autostartCommand(home: Home, o: AutostartOptions, quote = (arg: string) => `"${arg}"`): string {
   const node = o.node ?? nodeProgram(home);
   const cli = o.cli ?? path.join(home.runtime, "dist", "src", "cli.js");
-  return `"${node}" "${cli}" gateway start --home "${home.root}"`;
+  return `${quote(node)} ${quote(cli)} gateway start --home ${quote(home.root)}`;
 }
 
 function desktopFile(name: string): string {
   const config = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
   return path.join(config, "autostart", `${name.toLowerCase()}.desktop`);
+}
+
+// A desktop file's Exec value is unescaped twice: first as a string (where "\\" stands for one backslash
+// and "\n", "\t", "\r" for those characters), then as a command line, where a backslash inside quotes
+// takes away the meaning of ", $, ` and \. A literal % is written %% because %f, %u and the like are
+// filled in by the launcher.
+function quoteForExec(arg: string): string {
+  return `"${arg.replace(/[\\$`"]/g, "\\$&")}"`;
+}
+
+/** Applies the string-level escaping to a command whose arguments went through quoteForExec. */
+function toExec(command: string): string {
+  const escapes: Record<string, string> = { "\\": "\\\\", "\n": "\\n", "\t": "\\t", "\r": "\\r" };
+  return command.replace(/[\\\n\t\r]/g, (c) => escapes[c]!).replace(/%/g, "%%");
+}
+
+/** Reverses toExec and quoteForExec. */
+function fromExec(exec: string): string {
+  const unescaped = exec.replace(/\\(.)/g, (m, c: string) => ({ s: " ", n: "\n", t: "\t", r: "\r", "\\": "\\" })[c] ?? m);
+  return unescaped.replace(/\\([\\$`"])/g, "$1").replace(/%%/g, "%");
+}
+
+/** How entries were read before toExec: one backslash before $, ` and \, and % left as it is. */
+function fromOldExec(exec: string): string {
+  return exec.replace(/\\([\\$`])/g, "$1");
+}
+
+/** Whether two spellings of a folder name the same place: Windows ignores case and has other spellings (8.3 names, junctions). */
+function samePath(a: string, b: string): boolean {
+  const real = (p: string) => {
+    const full = path.resolve(p);
+    try {
+      return fs.realpathSync.native(full);
+    } catch {
+      return full;
+    }
+  };
+  const [x, y] = [real(a), real(b)];
+  return process.platform === "win32" ? x.toLowerCase() === y.toLowerCase() : x === y;
 }
 
 function requireSupported(): void {
@@ -70,8 +120,12 @@ function requireSupported(): void {
 
 export function autostartStatus(home: Home, o: AutostartOptions = {}): AutostartState {
   requireSupported();
+  // the home is the last argument; [^] also takes a newline in it
+  const homeOf = (command: string) => /--home "([^]*)"/.exec(command)?.[1] ?? "";
+  const isFor = (command: string) => !!homeOf(command) && samePath(homeOf(command), home.root);
   const name = o.name ?? "OpenHermes";
   let command = "";
+  let unsure = false;
   let where: string;
   if (process.platform === "win32") {
     where = `${RUN_KEY}\\${name}`;
@@ -80,15 +134,42 @@ export function autostartStatus(home: Home, o: AutostartOptions = {}): Autostart
   } else {
     where = desktopFile(name);
     try {
-      command = /^Exec=(.*)$/m.exec(fs.readFileSync(where, "utf8"))?.[1] ?? "";
+      const exec = /^Exec=(.*)$/m.exec(fs.readFileSync(where, "utf8"))?.[1] ?? "";
+      // An entry written by an older version may only read right the old way, such as one with %% in its
+      // path. When neither reading is this home, the one whose folder exists wins; if that does not
+      // settle it, the entry is marked unsure so that nothing removes it as stale on a wrong reading.
+      const fresh = fromExec(exec);
+      const old = fromOldExec(exec);
+      command = fresh;
+      if (isFor(fresh)) command = fresh;
+      else if (isFor(old)) command = old;
+      else if (homeOf(fresh) !== homeOf(old)) {
+        const [freshThere, oldThere] = [fs.existsSync(homeOf(fresh)), fs.existsSync(homeOf(old))];
+        if (oldThere && !freshThere) command = old;
+        else unsure = freshThere === oldThere;
+      }
     } catch {}
   }
-  return { enabled: !!command, command, where, forThisHome: command.includes(`"${home.root}"`) };
+  return { enabled: !!command, command, where, home: homeOf(command), forThisHome: isFor(command), ...(unsure ? { unsure } : {}) };
 }
 
 export function setAutostart(home: Home, on: boolean, o: AutostartOptions = {}): AutostartState {
   requireSupported();
   const name = o.name ?? "OpenHermes";
+  // There is one startup entry per user. When it starts another installation, switching this one
+  // off (or uninstalling it) must not take away that installation's start at login.
+  // An entry for a home folder that no longer holds an installation (deleted or moved) starts nothing
+  // and could not be removed from anywhere else, so it goes. The runtime folder alone is no sign of
+  // that: `update` moves it away for a moment, so only a home with neither its vault nor its data counts.
+  let removedStale: string | undefined;
+  if (!on) {
+    const current = autostartStatus(home, o);
+    if (current.enabled && !current.forThisHome) {
+      const gone = !!current.home && !["vault", "data"].some((d) => fs.existsSync(path.join(current.home, d)));
+      if (!gone || current.unsure) return current;
+      removedStale = current.home;
+    }
+  }
   if (process.platform === "win32") {
     const args = on ? ["add", RUN_KEY, "/v", name, "/t", "REG_SZ", "/d", autostartCommand(home, o), "/f"] : ["delete", RUN_KEY, "/v", name, "/f"];
     const r = spawnSync("reg", args, { encoding: "utf8", windowsHide: true });
@@ -98,11 +179,10 @@ export function setAutostart(home: Home, on: boolean, o: AutostartOptions = {}):
     const file = desktopFile(name);
     if (on) {
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      const exec = autostartCommand(home, o).replace(/[\\$`]/g, "\\$&");
-      fs.writeFileSync(file, `[Desktop Entry]\nType=Application\nName=OpenHermes gateway\nComment=Starts the OpenHermes gateway when you log in\nExec=${exec}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n`);
+      fs.writeFileSync(file, `[Desktop Entry]\nType=Application\nName=OpenHermes gateway\nComment=Starts the OpenHermes gateway when you log in\nExec=${toExec(autostartCommand(home, o, quoteForExec))}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n`);
     } else fs.rmSync(file, { force: true });
   }
-  return autostartStatus(home, o);
+  return { ...autostartStatus(home, o), removedStale };
 }
 
 // ---------------------------------------------------------------------------

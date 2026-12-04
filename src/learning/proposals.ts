@@ -162,10 +162,23 @@ export function applyProposal(home: Home, config: Config, p: Proposal, origin: P
       let next: string;
       if (p.new_text.trim()) next = current.replace(p.old_text, () => p.new_text.replace(/\s+/g, " ").trim());
       else {
-        // removing: drop the whole list item when the text is all there is on its line
-        const line = current.split("\n").find((l) => l.includes(p.old_text));
-        if (line !== undefined) {
-          next = line.replace(/^\s*[-*+]\s*/, "").trim() === p.old_text.trim() ? current.replace(line + "\n", "") : current.replace(p.old_text, "");
+        // removing: drop the whole list item when the text is all there is on its line, with or without its bullet.
+        // The line is taken out of the list of lines, so the last line goes too when the file has no final line break.
+        // Sub-items indented under a removed item stay where they are; they are not removed with it.
+        // A bullet is a marker followed by a space, so text that starts with "*", "-" or "+" ("**Name**", "+47") keeps it.
+        const bullet = /^\s*(?:[-*+]|\d+[.)])\s+/;
+        const lines = current.split("\n");
+        const line = lines.findIndex((l) => l.includes(p.old_text));
+        if (line !== -1) {
+          const entry = lines[line]!.replace(bullet, "").trim();
+          if (entry === p.old_text.trim() || entry === p.old_text.replace(bullet, "").trim()) {
+            lines.splice(line, 1);
+            next = lines.join("\n");
+          } else if (bullet.test(p.old_text)) {
+            // Text given with its bullet is meant as a whole entry; removing it from part of one would leave the rest
+            // of that entry without its bullet.
+            throw new ProposalError("the text to forget starts with a bullet but is only part of an entry; forget the whole entry or only the words");
+          } else next = current.replace(p.old_text, "");
         } else {
           // The text spans lines (for example two list items), so no single line holds it. It is removed where it is,
           // and what is left of the first and last line it touches becomes one line.

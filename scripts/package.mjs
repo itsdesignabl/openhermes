@@ -7,13 +7,20 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const notBuilt = () => {
+  console.error("Run `npm run build` first.");
+  process.exit(1);
+};
+// Only a missing file means the program was not built; any other error is a real problem and is shown as it is.
 const built = (file) =>
-  import(new URL(`../dist/src/${file}`, import.meta.url).href).catch(() => {
-    console.error("Run `npm run build` first.");
-    process.exit(1);
+  import(new URL(`../dist/src/${file}`, import.meta.url).href).catch((err) => {
+    if (err?.code === "ERR_MODULE_NOT_FOUND") notBuilt();
+    throw err;
   });
 const { writeZip, filesUnder } = await built("util/zip.js");
 const { PACKAGE_FILES } = await built("install.js");
+// a dist built before PACKAGE_FILES existed
+if (!Array.isArray(PACKAGE_FILES)) notBuilt();
 
 const out = path.join(root, "release");
 const stage = path.join(out, "stage");

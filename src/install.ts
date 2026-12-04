@@ -119,9 +119,9 @@ export type UpdateOptions = {
 
 /**
  * The single files from the source tree that go into a release package (scripts/package.mjs), next to
- * dist/, examples/ and the libraries. docs/PLUGINS.md is there because System/config.md points to it.
+ * dist/, examples/ and the libraries. The docs are there because System/config.md and the README point to them.
  */
-export const PACKAGE_FILES = ["package.json", "package-lock.json", "LICENSE", "README.md", "uninstall.ps1", "docs/PLUGINS.md"];
+export const PACKAGE_FILES = ["package.json", "package-lock.json", "LICENSE", "README.md", "uninstall.ps1", "docs/PLUGINS.md", "docs/INSTALL-WINDOWS.md"];
 
 /**
  * What only exists in a source tree. Not carried into a release package's folder from the old one;

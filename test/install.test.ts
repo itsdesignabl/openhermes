@@ -51,12 +51,16 @@ test("launcher: prefers the Node.js in the home folder and is rewritten when out
   }
 });
 
-test("package: the program folder has every doc the starter notes point to", () => {
+test("package: the program folder has every doc the starter notes and the packaged text files point to", () => {
   // tests run from dist/test, two folders below the source tree
   const root = path.resolve(import.meta.dirname, "..", "..");
   for (const name of PACKAGE_FILES) assert.ok(fs.existsSync(path.join(root, name)), `${name} is in the source tree`);
-  const mentioned = new Set(Object.values(STARTER_NOTES).flatMap((text) => text.match(/\bdocs\/[\w.-]+/g) ?? []));
-  assert.ok(mentioned.has("docs/PLUGINS.md"));
+  // up to and including the extension, so a full stop after the name is not taken along
+  const docs = (text: string) => text.match(/\bdocs\/[\w-]+(?:\/[\w-]+)*\.\w+/g) ?? [];
+  assert.deepEqual(docs("See docs/PLUGINS.md."), ["docs/PLUGINS.md"]);
+  const texts = [...Object.values(STARTER_NOTES), ...PACKAGE_FILES.filter((f) => f.endsWith(".md")).map((f) => fs.readFileSync(path.join(root, f), "utf8"))];
+  const mentioned = new Set(texts.flatMap(docs));
+  assert.ok(mentioned.has("docs/PLUGINS.md") && mentioned.has("docs/INSTALL-WINDOWS.md"));
   for (const doc of mentioned) assert.ok(PACKAGE_FILES.includes(doc), `${doc} is packaged`);
 });
 

@@ -3,7 +3,7 @@ import path from "node:path";
 import readline from "node:readline/promises";
 import { parseArgs } from "node:util";
 import { App } from "./app.js";
-import { loadConfig, loadPolicies } from "./kernel/config.js";
+import { loadConfig, loadPolicies, type Config } from "./kernel/config.js";
 import { locateHome } from "./kernel/home.js";
 import { alwaysWhat, readApproval } from "./kernel/policy.js";
 import { MemoryIndex } from "./memory/index.js";
@@ -599,51 +599,68 @@ export async function main(argv: string[]): Promise<number> {
       console.log(`Home folder: ${home.root}`);
       line(home.exists(), "vault exists");
       if (!home.exists()) return 1;
+      let config: Config | undefined;
       try {
-        loadConfig(home);
+        config = loadConfig(home);
         line(true, "System/config.md is valid");
       } catch (err) {
         line(false, `System/config.md: ${(err as Error).message}`);
       }
+      let policiesOk = false;
       try {
         loadPolicies(home);
+        policiesOk = true;
         line(true, "System/policies.md is valid");
       } catch (err) {
         line(false, `System/policies.md: ${(err as Error).message}`);
       }
-      const config = loadConfig(home);
-      if (config.provider.base_url) {
-        let ok = false;
-        try {
-          ok = (await fetch(config.provider.base_url.replace(/\/+$/, "") + "/models", { signal: AbortSignal.timeout(5000) })).ok;
-        } catch {}
-        line(ok, `model endpoint reachable: ${config.provider.base_url}`);
-      } else {
-        line(!!findServerBinary(home), "local model server installed in runtime/llama");
-        line(!!findModelFile(home, config), "model file present in models/");
-      }
-      {
-        const app = await App.start(home, { watch: false });
-        {
-          const b = app.describeContext();
-          const share = Math.round((b.conversationTokens / b.windowTokens) * 100);
-          const text = `context: of ${b.windowTokens} tokens, about ${b.fixedTokens} go to instructions, memory and tools, ${b.reserveTokens} are kept for the answer, and ${b.conversationTokens} (${share}%) are left for the conversation`;
-          // under a quarter of the window for the conversation leaves little room for tool results
-          if (share < 25) console.log(`warn  ${text}. Use a model with a larger window, shorten MEMORY.md and USER.md, or limit the agent's tools in agent.md.`);
-          else line(true, text);
+      // Without a valid config the model, the backend and the plugins cannot be checked, and the agent
+      // does not start without valid policies either. The checks after them need neither and are most
+      // useful exactly when something is broken.
+      if (!config) console.log("skip  model, context, commands and plugins: fix System/config.md first");
+      else {
+        if (config.provider.base_url) {
+          let ok = false;
+          try {
+            ok = (await fetch(config.provider.base_url.replace(/\/+$/, "") + "/models", { signal: AbortSignal.timeout(5000) })).ok;
+          } catch {}
+          line(ok, `model endpoint reachable: ${config.provider.base_url}`);
+        } else {
+          line(!!findServerBinary(home), "local model server installed in runtime/llama");
+          line(!!findModelFile(home, config), "model file present in models/");
         }
-        const problem = await app.backend.check();
-        const auto = config.backend.type === "auto";
-        if (problem) line(false, `commands (${app.backend.name}): ${problem}`);
-        else if (app.backend.name === "local" && auto) {
-          console.log("warn  commands are NOT sandboxed: Docker was not found, so they run directly on this computer. Install and start Docker Desktop to confine them, or set backend.type: local to accept this.");
-        } else if (app.backend.name === "local") line(true, "commands run on this computer, without a sandbox (backend.type: local)");
-        else line(true, `commands run in the ${app.backend.name} ${app.backend.sandboxed ? "sandbox" : "backend"}${auto ? " (found automatically)" : ""}`);
-        for (const name of [...config.plugins, ...config.external_plugins.map((p) => p.name)]) {
-          const failure = app.startupLogs.find((e) => e.level === "error" && e.message.startsWith(`plugin '${name}'`));
-          line(!failure, failure ? failure.message : `plugin '${name}' loaded`);
+        if (!policiesOk) console.log("skip  context, commands and plugins: fix System/policies.md first");
+        else {
+          try {
+            const app = await App.start(home, { watch: false });
+            try {
+              {
+                const b = app.describeContext();
+                const share = Math.round((b.conversationTokens / b.windowTokens) * 100);
+                const text = `context: of ${b.windowTokens} tokens, about ${b.fixedTokens} go to instructions, memory and tools, ${b.reserveTokens} are kept for the answer, and ${b.conversationTokens} (${share}%) are left for the conversation`;
+                // under a quarter of the window for the conversation leaves little room for tool results
+                if (share < 25) console.log(`warn  ${text}. Use a model with a larger window, shorten MEMORY.md and USER.md, or limit the agent's tools in agent.md.`);
+                else line(true, text);
+              }
+              const problem = await app.backend.check();
+              const auto = config.backend.type === "auto";
+              if (problem) line(false, `commands (${app.backend.name}): ${problem}`);
+              else if (app.backend.name === "local" && auto) {
+                console.log("warn  commands are NOT sandboxed: Docker was not found, so they run directly on this computer. Install and start Docker Desktop to confine them, or set backend.type: local to accept this.");
+              } else if (app.backend.name === "local") line(true, "commands run on this computer, without a sandbox (backend.type: local)");
+              else line(true, `commands run in the ${app.backend.name} ${app.backend.sandboxed ? "sandbox" : "backend"}${auto ? " (found automatically)" : ""}`);
+              for (const name of [...config.plugins, ...config.external_plugins.map((p) => p.name)]) {
+                const failure = app.startupLogs.find((e) => e.level === "error" && e.message.startsWith(`plugin '${name}'`));
+                line(!failure, failure ? failure.message : `plugin '${name}' loaded`);
+              }
+            } finally {
+              await app.stop();
+            }
+          } catch (err) {
+            // whatever else is wrong with the agent is reported like any other failed check
+            line(false, `agent: ${(err as Error).message}`);
+          }
         }
-        await app.stop();
       }
       {
         const { secretsStatus } = await import("./kernel/secrets.js");

@@ -162,13 +162,20 @@ export function applyProposal(home: Home, config: Config, p: Proposal, origin: P
       else {
         // removing: drop the whole list item when the text is all there is on its line, with or without its bullet.
         // The line is taken out of the list of lines, so the last line goes too when the file has no final line break.
-        const bullet = /^\s*[-*+]\s*/;
+        // Sub-items indented under a removed item stay where they are; they are not removed with it.
+        // A bullet is a marker followed by a space, so text that starts with "*", "-" or "+" ("**Name**", "+47") keeps it.
+        const bullet = /^\s*(?:[-*+]|\d+[.)])\s+/;
         const lines = current.split("\n");
         const line = lines.findIndex((l) => l.includes(p.old_text));
         if (line !== -1) {
-          if (lines[line]!.replace(bullet, "").trim() === p.old_text.replace(bullet, "").trim()) {
+          const entry = lines[line]!.replace(bullet, "").trim();
+          if (entry === p.old_text.trim() || entry === p.old_text.replace(bullet, "").trim()) {
             lines.splice(line, 1);
             next = lines.join("\n");
+          } else if (bullet.test(p.old_text)) {
+            // Text given with its bullet is meant as a whole entry; removing it from part of one would leave the rest
+            // of that entry without its bullet.
+            throw new ProposalError("the text to forget starts with a bullet but is only part of an entry; forget the whole entry or only the words");
           } else next = current.replace(p.old_text, "");
         } else {
           // The text spans lines (for example two list items), so no single line holds it. It is removed where it is,

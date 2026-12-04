@@ -5,7 +5,7 @@ import type { Session } from "../agent/session.js";
 import { parseDuration } from "../gateway/cron.js";
 import type { ChatMessage } from "../provider/openai.js";
 import { consolidateMemory, curate, type CuratorReport } from "./curator.js";
-import { createInboxNote, fileUnderDone, findPending, inboxDir, listInbox, readInboxNote, resolveInboxItem, type InboxItem, type Resolution } from "./inbox.js";
+import { asFiled, createInboxNote, waitingKey, fileUnderDone, findPending, inboxDir, listInbox, readInboxNote, resolveInboxItem, type InboxItem, type Resolution } from "./inbox.js";
 import { applyProposal, describe, memoryLimit, policyActionFor, ProposalError, type Proposal, type ProposalOrigin } from "./proposals.js";
 import { reflect, renderTranscript } from "./reflect.js";
 import { scanText } from "./scanner.js";
@@ -148,7 +148,7 @@ export class Learner {
   /** Each proposal is applied, sent to the Inbox, or dropped, as the policies say. */
   async process(proposals: Proposal[], origin: ProposalOrigin): Promise<ReflectionOutcome> {
     const outcome: ReflectionOutcome = { session: origin.session, applied: [], pending: [], skipped: [] };
-    const waiting = new Set(listInbox(this.app.home).filter((i) => i.status === "pending").map((i) => i.title));
+    const waiting = new Set(listInbox(this.app.home).filter((i) => i.status === "pending").map((i) => waitingKey(i.proposal)));
     for (const p of proposals) {
       const title = describe(p);
       // a skill the agent drafts is held to the same checks as an imported one
@@ -163,15 +163,24 @@ export class Learner {
       if (rule === "deny") {
         outcome.skipped.push(`${title} (policy ${action} is deny)`);
       } else if (rule === "ask") {
-        if (waiting.has(title)) {
+        // The note holds the tidied text, and that is what is approved later. So that form is checked, compared with
+        // the suggestions already waiting (which were read back the same way) and filed. Applied directly, the
+        // proposal is used as written: applyProposal evens out memory text itself.
+        const filed = asFiled(p);
+        if (typeof filed === "string") {
+          outcome.skipped.push(`${title} (${filed})`);
+          continue;
+        }
+        const key = waitingKey(filed);
+        if (waiting.has(key)) {
           outcome.skipped.push(`${title} (already waiting in the Inbox)`);
           continue;
         }
-        const item = createInboxNote(this.app.home, p, origin, REASONS[action] ?? "your policy asks for it");
-        waiting.add(title);
+        const item = createInboxNote(this.app.home, filed, origin, REASONS[action] ?? "your policy asks for it");
+        waiting.add(key);
         this.app.recordWrite(item.file);
-        outcome.pending.push(title);
-        await this.app.bus.emit("proposal.created", { id: item.id, title, file: item.file, agent: origin.agent, conversation: origin.conversation });
+        outcome.pending.push(item.title);
+        await this.app.bus.emit("proposal.created", { id: item.id, title: item.title, file: item.file, agent: origin.agent, conversation: origin.conversation });
       } else {
         try {
           let changed: string[];

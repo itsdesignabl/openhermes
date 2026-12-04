@@ -21,6 +21,8 @@ export class DiscordChannel implements Channel {
   private botId = "";
   private backoff = 1000;
   private acked = true;
+  /** Why the last attempt could not identify (the token was missing), until a connection succeeds again. */
+  private tokenMissing?: string;
 
   constructor(private ctx: ChannelContext) {}
 
@@ -47,7 +49,8 @@ export class DiscordChannel implements Channel {
 
   private connect(): void {
     if (this.abort.signal.aborted) return;
-    this.state = this.state === "stopped" ? "connecting" : "reconnecting";
+    // While waiting for the token, keep showing why the channel is not connected.
+    if (!this.tokenMissing) this.state = this.state === "stopped" ? "connecting" : "reconnecting";
     this.acked = true;
     const ws = new WebSocket(this.cfg.gateway_url);
     this.ws = ws;
@@ -58,40 +61,22 @@ export class DiscordChannel implements Channel {
       } catch {
         return;
       }
-      if (typeof p.s === "number") this.seq = p.s;
-      switch (p.op) {
-        case 10: // HELLO
-          clearInterval(this.heartbeat);
-          this.heartbeat = setInterval(() => {
-            if (!this.acked) return ws.close(4000, "heartbeat not acknowledged");
-            this.acked = false;
-            ws.send(JSON.stringify({ op: 1, d: this.seq }));
-          }, p.d.heartbeat_interval);
-          ws.send(
-            JSON.stringify({
-              op: 2,
-              d: { token: this.token(), intents: INTENTS, properties: { os: process.platform, browser: "openhermes", device: "openhermes" } },
-            }),
-          );
-          break;
-        case 11:
-          this.acked = true;
-          break;
-        case 1:
-          ws.send(JSON.stringify({ op: 1, d: this.seq }));
-          break;
-        case 7: // RECONNECT
-        case 9: // INVALID SESSION
-          ws.close(4000, "server asked for a reconnect");
-          break;
-        case 0:
-          if (p.t === "READY") {
-            this.botId = p.d.user.id;
-            this.state = "connected";
-            this.backoff = 1000;
-            this.ctx.log("info", `Discord connected as ${p.d.user.username}`);
-          } else if (p.t === "MESSAGE_CREATE") this.handle(p.d);
-          break;
+      // An error thrown in a listener would be uncaught and end the whole gateway process, so every
+      // error is handled here and treated as a broken connection, retried with the usual backoff.
+      // A missing token is retried too: the gateway reports a key store it cannot read at this
+      // moment the same way as a deleted token, and the channel should recover once it is readable.
+      try {
+        this.onPayload(ws, p);
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        if (err instanceof FatalChannelError) {
+          if (this.tokenMissing !== reason) this.ctx.log("error", `Discord cannot connect: ${reason}. Retrying until it is set`);
+          this.tokenMissing = reason;
+          this.state = reason;
+        } else {
+          this.ctx.log("warn", `Discord could not handle a gateway message: ${reason}`);
+        }
+        ws.close(4000, "could not handle a gateway message");
       }
     });
     ws.addEventListener("close", (ev) => {
@@ -103,12 +88,63 @@ export class DiscordChannel implements Channel {
         this.ctx.log("error", `Discord stopped: ${fatal}`);
         return;
       }
-      this.state = "reconnecting";
-      this.ctx.log("warn", `Discord connection closed (${ev.code}). Retrying in ${Math.round(this.backoff / 1000)}s`);
+      if (this.tokenMissing) this.state = this.tokenMissing; // already logged once, not on every retry
+      else {
+        this.state = "reconnecting";
+        this.ctx.log("warn", `Discord connection closed (${ev.code}). Retrying in ${Math.round(this.backoff / 1000)}s`);
+      }
       void sleep(this.backoff, this.abort.signal).then(() => this.connect());
       this.backoff = Math.min(this.backoff * 2, 30000);
     });
     ws.addEventListener("error", () => {});
+  }
+
+  private onPayload(ws: WebSocket, p: any): void {
+    if (typeof p.s === "number") this.seq = p.s;
+    switch (p.op) {
+      case 10: { // HELLO
+        const token = this.token();
+        clearInterval(this.heartbeat);
+        this.heartbeat = setInterval(() => {
+          if (!this.acked) return ws.close(4000, "heartbeat not acknowledged");
+          this.acked = false;
+          ws.send(JSON.stringify({ op: 1, d: this.seq }));
+        }, p.d.heartbeat_interval);
+        ws.send(
+          JSON.stringify({
+            op: 2,
+            d: { token, intents: INTENTS, properties: { os: process.platform, browser: "openhermes", device: "openhermes" } },
+          }),
+        );
+        break;
+      }
+      case 11:
+        this.acked = true;
+        break;
+      case 1:
+        ws.send(JSON.stringify({ op: 1, d: this.seq }));
+        break;
+      case 7: // RECONNECT
+      case 9: // INVALID SESSION
+        ws.close(4000, "server asked for a reconnect");
+        break;
+      case 0:
+        if (p.t === "READY") {
+          this.botId = p.d.user.id;
+          this.tokenMissing = undefined;
+          this.state = "connected";
+          this.backoff = 1000;
+          this.ctx.log("info", `Discord connected as ${p.d.user.username}`);
+        } else if (p.t === "MESSAGE_CREATE") {
+          // A problem with one message drops just that message, not the connection.
+          try {
+            this.handle(p.d);
+          } catch (err) {
+            this.ctx.log("warn", `Discord could not handle a message: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+        break;
+    }
   }
 
   private handle(msg: any): void {

@@ -197,7 +197,12 @@ export type UpdateOptions = {
   log: (line: string) => void;
 };
 
-/** What only exists in a source tree. Not carried into a release package's folder. */
+/**
+ * What only exists in a source tree. Not carried into a release package's folder from the old one.
+ * The docs a package needs (docs/PLUGINS.md and docs/INSTALL-WINDOWS.md, see PACKAGE_FILES) come with
+ * the new package instead; anything else in runtime/docs, including files the user put there, is
+ * not carried over on update.
+ */
 const SOURCE_ONLY = new Set([".git", ".github", ".gitignore", "src", "test", "docs", "scripts", "obsidian-plugin", "tsconfig.json", "release", "install.ps1"]);
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));

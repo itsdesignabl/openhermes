@@ -5,8 +5,9 @@ import test from "node:test";
 import { autostartStatus, describeVersion, setAutostart, update, versionInfo } from "../src/install.js";
 import { Home } from "../src/kernel/home.js";
 import { main } from "../src/main.js";
+import { PACKAGE_FILES, PACKAGE_FOLDERS } from "../src/package-files.js";
 import { extractZip, filesUnder, readZip, writeZip } from "../src/util/zip.js";
-import { launcherPath, writeLauncher } from "../src/vault/layout.js";
+import { launcherPath, STARTER_NOTES, writeLauncher } from "../src/vault/layout.js";
 import { tempHome } from "./helpers.js";
 
 test("zip: what is written can be read back, and an entry outside the folder is refused", () => {
@@ -53,6 +54,35 @@ test("launcher: prefers the Node.js in the home folder and is rewritten when out
   }
 });
 
+test("package: the program folder has every doc the starter notes and the packaged text files point to", () => {
+  // tests run from dist/test, two folders below the source tree
+  const root = path.resolve(import.meta.dirname, "..", "..");
+  for (const name of PACKAGE_FILES) assert.ok(fs.existsSync(path.join(root, name)), `${name} is in the source tree`);
+  // Up to and including the extension, so a full stop after the name is not taken along; with / or \;
+  // and not inside a web address, where docs/ is some other site's folder.
+  const docs = (text: string) => (text.match(/(?<![\w/.:-])docs[/\\][\w-]+(?:[/\\][\w-]+)*\.\w+/g) ?? []).map((d) => d.replace(/\\/g, "/"));
+  assert.deepEqual(docs("See docs/PLUGINS.md. Or docs\\INSTALL-WINDOWS.md, not https://example.com/docs/x.md"), ["docs/PLUGINS.md", "docs/INSTALL-WINDOWS.md"]);
+  const markdown = PACKAGE_FILES.filter((f) => f.endsWith(".md"));
+  const texts = [...Object.values(STARTER_NOTES), ...markdown.map((f) => fs.readFileSync(path.join(root, f), "utf8"))];
+  const mentioned = new Set(texts.flatMap(docs));
+  assert.ok(mentioned.has("docs/PLUGINS.md") && mentioned.has("docs/INSTALL-WINDOWS.md"));
+  for (const doc of mentioned) assert.ok(PACKAGE_FILES.includes(doc), `${doc} is packaged`);
+
+  // relative links inside the packaged Markdown files lead to something in the package
+  const packaged = (rel: string) =>
+    PACKAGE_FILES.includes(rel) || PACKAGE_FOLDERS.some((d) => rel.startsWith(`${d}/`) && fs.existsSync(path.join(root, rel)));
+  let links = 0;
+  for (const f of markdown) {
+    for (const [, target] of fs.readFileSync(path.join(root, f), "utf8").matchAll(/\]\(([^)\s#]+)(?:#[^)]*)?\)/g)) {
+      if (/^[a-z]+:/i.test(target!)) continue;
+      const rel = path.posix.normalize(path.posix.join(path.posix.dirname(f), target!));
+      assert.ok(packaged(rel), `${f} links to ${target}, which is not in the package`);
+      links++;
+    }
+  }
+  assert.ok(links >= 4, "the README's and the plugin guide's links were found");
+});
+
 /** A stand-in release package whose program records how it was called. */
 function fakePackage(version: string, cliBody?: string): Buffer {
   const cli = cliBody ?? `import fs from "node:fs";\nfs.appendFileSync(new URL("../../calls.txt", import.meta.url), process.argv.slice(2).join(" ") + "\\n");\n`;
@@ -61,6 +91,7 @@ function fakePackage(version: string, cliBody?: string): Buffer {
     { name: "release.json", data: Buffer.from(JSON.stringify({ version, commit: "abcdef1234" })) },
     { name: "dist/src/cli.js", data: Buffer.from(cli) },
     { name: "node_modules/lib/index.js", data: Buffer.from("export {};") },
+    { name: "docs/PLUGINS.md", data: Buffer.from("# Plugins") },
   ]);
 }
 
@@ -73,6 +104,8 @@ test("update: a package replaces the program, keeps what the user added, and lea
     fs.mkdirSync(path.join(home.runtime, "llama"));
     fs.writeFileSync(path.join(home.runtime, "llama", "server.bin"), "model server");
     fs.mkdirSync(path.join(home.runtime, "src"));
+    fs.mkdirSync(path.join(home.runtime, "docs"));
+    fs.writeFileSync(path.join(home.runtime, "docs", "PROPOSAL.md"), "only in a source tree");
     const soul = path.join(home.vault, "Agents", "main", "SOUL.md");
     fs.writeFileSync(soul, "my own personality");
     fs.writeFileSync(launcherPath(home), "stale");
@@ -89,6 +122,7 @@ test("update: a package replaces the program, keeps what the user added, and lea
     assert.ok(!fs.existsSync(path.join(home.runtime, "dist", "old.js")), "old program files are gone");
     assert.equal(fs.readFileSync(path.join(home.runtime, "llama", "server.bin"), "utf8"), "model server");
     assert.ok(!fs.existsSync(path.join(home.runtime, "src")), "source folders are not carried into a package install");
+    assert.deepEqual(fs.readdirSync(path.join(home.runtime, "docs")), ["PLUGINS.md"], "the docs come from the package");
     assert.ok(!fs.existsSync(`${home.runtime}.old`) && !fs.existsSync(`${home.runtime}.new`));
     assert.equal(fs.readFileSync(soul, "utf8"), "my own personality");
     // the new program was tried before the swap, then asked to finish the update

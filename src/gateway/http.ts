@@ -158,16 +158,17 @@ export class GatewayHttp {
         agent,
         persist: body.persist === true,
         signal: abort.signal,
-        approver: (action, detail) =>
+        approver: (action, detail, canAlways) =>
           new Promise<boolean | "always">((resolve) => {
             const id = crypto.randomUUID();
             mine.add(id);
             this.approvals.set(id, (ok) => {
               mine.delete(id);
               this.approvals.delete(id);
-              resolve(ok);
+              // "always" where it was not offered counts as yes, once
+              resolve(ok === "always" && !canAlways ? true : ok);
             });
-            write({ type: "approval", id, action, detail });
+            write({ type: "approval", id, action, detail, always: canAlways });
           }),
       });
       write({ type: "done", text: result.text, steps: result.steps });

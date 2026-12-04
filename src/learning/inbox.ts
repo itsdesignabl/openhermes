@@ -46,10 +46,20 @@ function joinContent(fields: Record<string, unknown>, content: string): unknown 
 /**
  * The proposal as it reads back from its Inbox note, where the content is trimmed.
  * Describing and filing this form keeps a suggestion that only differs in surrounding whitespace from being filed twice.
+ * Returns the reason instead when the trimmed proposal is no longer valid.
  */
-export function asFiled(p: Proposal): Proposal {
+export function asFiled(p: Proposal): Proposal | string {
+  // a change to text that is only whitespace would read back as Forget, which is not what was suggested
+  if (p.kind === "memory.replace" && p.new_text && !p.new_text.trim()) return "the new text is blank";
   const { fields, content } = splitContent(p);
-  return joinContent(fields, content) as Proposal;
+  const parsed = ProposalSchema.safeParse(joinContent(fields, content));
+  if (!parsed.success) return `it is not valid without the surrounding whitespace: ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`;
+  return parsed.data;
+}
+
+/** What two suggestions are compared by: their title, with runs of whitespace counted as one space, as memory stores them. */
+export function titleKey(title: string): string {
+  return title.replace(/\s+/g, " ").trim();
 }
 
 export function inboxDir(home: Home): string {

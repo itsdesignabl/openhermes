@@ -368,16 +368,40 @@ test("policies decide what a review may do: ask sends memory to the Inbox, deny 
 test("a suggestion with whitespace around its text is filed in the Inbox only once", async () => {
   await withApp(
     [],
-    async ({ app }) => {
+    async ({ app, home }) => {
+      fs.appendFileSync(v(home, "Memory/USER.md"), "- Lives in Oslo\n");
       const proposals = [
         { kind: "memory.add" as const, target: "user" as const, text: "Has two cats\n" },
         { kind: "memory.replace" as const, target: "user" as const, old_text: "Lives in Oslo", new_text: "  Lives in Bergen\n" },
       ];
       for (let i = 0; i < 3; i++) await app.learner.process(proposals, { agent: "main", session: "s" });
-      assert.deepEqual(app.learner.pending().map((i) => i.title), ["Remember (user): Has two cats", 'Update memory (user): "Lives in Oslo" → "Lives in Bergen"']);
+      // the same suggestion with its words spaced differently is the same suggestion
+      const again = await app.learner.process([{ kind: "memory.add", target: "user", text: "Has  two\ncats" }], { agent: "main", session: "s" });
+      assert.match(again.skipped[0]!, /already waiting in the Inbox/);
+      assert.deepEqual(app.learner.pending().map((i) => i.title).sort(), ["Remember (user): Has two cats", 'Update memory (user): "Lives in Oslo" → "Lives in Bergen"'].sort());
+
+      // a suggestion that is too short once trimmed, or a change to blank text, is skipped with the reason
+      const out = await app.learner.process(
+        [
+          { kind: "memory.add", target: "user", text: "  ok  " },
+          { kind: "memory.replace", target: "user", old_text: "Lives in Oslo", new_text: "   " },
+        ],
+        { agent: "main", session: "s" },
+      );
+      assert.deepEqual([out.applied.length, out.pending.length, out.skipped.length], [0, 0, 2]);
+      assert.match(out.skipped[0]!, /not valid without the surrounding whitespace: text:/);
+      assert.match(out.skipped[1]!, /the new text is blank/);
+      assert.equal(app.learner.pending().length, 2);
     },
     { policies: { "memory.edit": "ask" } },
   );
+  // a change to blank text applied directly is not turned into Forget either
+  await withApp([], async ({ app, home }) => {
+    fs.appendFileSync(v(home, "Memory/USER.md"), "- Lives in Oslo\n");
+    const out = await app.learner.process([{ kind: "memory.replace", target: "user", old_text: "Lives in Oslo", new_text: " \n " }], { agent: "main", session: "s" });
+    assert.match(out.skipped[0]!, /the new text is blank/);
+    assert.match(read(home, "Memory/USER.md"), /- Lives in Oslo/);
+  });
 });
 
 test("the agent cannot approve its own suggestions or write into the Inbox", async () => {

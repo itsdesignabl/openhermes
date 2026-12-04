@@ -5,7 +5,7 @@ import type { Session } from "../agent/session.js";
 import { parseDuration } from "../gateway/cron.js";
 import type { ChatMessage } from "../provider/openai.js";
 import { consolidateMemory, curate, type CuratorReport } from "./curator.js";
-import { asFiled, createInboxNote, fileUnderDone, findPending, inboxDir, listInbox, readInboxNote, resolveInboxItem, type InboxItem, type Resolution } from "./inbox.js";
+import { asFiled, createInboxNote, titleKey, fileUnderDone, findPending, inboxDir, listInbox, readInboxNote, resolveInboxItem, type InboxItem, type Resolution } from "./inbox.js";
 import { applyProposal, describe, memoryLimit, policyActionFor, ProposalError, type Proposal, type ProposalOrigin } from "./proposals.js";
 import { reflect, renderTranscript } from "./reflect.js";
 import { scanText } from "./scanner.js";
@@ -148,10 +148,15 @@ export class Learner {
   /** Each proposal is applied, sent to the Inbox, or dropped, as the policies say. */
   async process(proposals: Proposal[], origin: ProposalOrigin): Promise<ReflectionOutcome> {
     const outcome: ReflectionOutcome = { session: origin.session, applied: [], pending: [], skipped: [] };
-    const waiting = new Set(listInbox(this.app.home).filter((i) => i.status === "pending").map((i) => i.title));
+    const waiting = new Set(listInbox(this.app.home).filter((i) => i.status === "pending").map((i) => titleKey(i.title)));
     for (const p of proposals) {
       // titles are compared with those read back from the Inbox, so they are made from the same, trimmed, text
-      const title = describe(asFiled(p));
+      const filed = asFiled(p);
+      if (typeof filed === "string") {
+        outcome.skipped.push(`${titleKey(describe(p))} (${filed})`);
+        continue;
+      }
+      const title = describe(filed);
       // a skill the agent drafts is held to the same checks as an imported one
       const text = p.kind === "skill.create" ? p.body : p.kind === "skill.patch" ? p.new_text : "";
       const blocked = text ? scanText(text, "SKILL.md").find((f) => f.severity === "block") : undefined;
@@ -164,12 +169,12 @@ export class Learner {
       if (rule === "deny") {
         outcome.skipped.push(`${title} (policy ${action} is deny)`);
       } else if (rule === "ask") {
-        if (waiting.has(title)) {
+        if (waiting.has(titleKey(title))) {
           outcome.skipped.push(`${title} (already waiting in the Inbox)`);
           continue;
         }
-        const item = createInboxNote(this.app.home, asFiled(p), origin, REASONS[action] ?? "your policy asks for it");
-        waiting.add(title);
+        const item = createInboxNote(this.app.home, filed, origin, REASONS[action] ?? "your policy asks for it");
+        waiting.add(titleKey(title));
         this.app.recordWrite(item.file);
         outcome.pending.push(title);
         await this.app.bus.emit("proposal.created", { id: item.id, title, file: item.file, agent: origin.agent, conversation: origin.conversation });

@@ -5,6 +5,7 @@ import { parseArgs } from "node:util";
 import { App } from "./app.js";
 import { loadConfig, loadPolicies } from "./kernel/config.js";
 import { locateHome } from "./kernel/home.js";
+import { alwaysWhat, canAlways as offersAlways, readApproval } from "./kernel/policy.js";
 import { MemoryIndex } from "./memory/index.js";
 import { findModelFile, findServerBinary, installModel, installServer } from "./model/local.js";
 import { scaffold } from "./vault/layout.js";
@@ -126,10 +127,10 @@ export async function main(argv: string[]): Promise<number> {
               return false;
             }
             const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
-            const canAlways = action.startsWith("command.");
-            const reply = (await rl.question(`Allow ${action}: ${detail}? [y/N${canAlways ? "/a = always" : ""}] `)).trim();
+            const canAlways = offersAlways(action);
+            const reply = await rl.question(`Allow ${action}: ${detail}? [y/N${canAlways ? `/a = always allow ${alwaysWhat(action)}` : ""}] `);
             rl.close();
-            return canAlways && /^a/i.test(reply) ? "always" : /^y/i.test(reply);
+            return readApproval(reply, canAlways);
           },
         );
         console.log(answer);
@@ -250,7 +251,11 @@ export async function main(argv: string[]): Promise<number> {
       if (what === "vault") {
         const src = positional ?? values.source;
         if (!src) throw new Error("Give the folder to copy: openhermes import vault <folder>");
-        const r = importVault(home, src);
+        const r = importVault(home, src, { dryRun });
+        if (dryRun) {
+          console.log(`Dry run: nothing was written. ${r.files} files would be copied to ${home.display(r.dest)}.`);
+          return 0;
+        }
         await commit(`Import notes from ${src}`);
         console.log(`Copied ${r.files} files to ${home.display(r.dest)}. The original was not changed.`);
         return 0;
@@ -267,7 +272,7 @@ export async function main(argv: string[]): Promise<number> {
         }
         return 0;
       }
-      throw new Error("Use: openhermes import openclaw | hermes [--source <folder>] [--dry-run] [--agent <name>]   or   openhermes import vault <folder>");
+      throw new Error("Use: openhermes import openclaw | hermes [--source <folder>] [--dry-run] [--agent <name>]   or   openhermes import vault <folder> [--dry-run]");
     }
 
     case "inbox": {
@@ -373,16 +378,20 @@ export async function main(argv: string[]): Promise<number> {
         }
         throw new Error("Use: openhermes skills [list] | import <folder> | scan <name> | trust <name> [--force] | block <name>");
       }
-      const { effectiveTrust } = await import("./learning/scanner.js");
+      const { effectiveTrust, readSkillNote, skillProblem } = await import("./learning/scanner.js");
       const { readUsage } = await import("./learning/curator.js");
       const { bodyHash } = await import("./learning/proposals.js");
-      const { parseNote } = await import("./vault/frontmatter.js");
       const dir = path.join(home.vault, "Skills");
       const usage = readUsage(home);
       const names = fs.existsSync(dir) ? fs.readdirSync(dir).filter((n) => !n.startsWith("_") && !n.startsWith(".") && fs.existsSync(path.join(dir, n, "SKILL.md"))) : [];
       if (!names.length) console.log("No skills yet.");
       for (const n of names.sort()) {
-        const { data, body } = parseNote<Record<string, any>>(fs.readFileSync(path.join(dir, n, "SKILL.md"), "utf8"));
+        const note = readSkillNote(path.join(dir, n, "SKILL.md"));
+        if (!note.ok) {
+          console.log(`${n}\n  problem: ${skillProblem(note)}; fix Skills/${n}/SKILL.md\n  trust: ${note.blocked ? "blocked" : "review"}\n`);
+          continue;
+        }
+        const { data, body } = note;
         const prov = data.provenance ?? {};
         const edited = prov.hash && prov.hash !== bodyHash(body) ? ", edited by hand since" : "";
         const trust = effectiveTrust(path.join(dir, n, "SKILL.md"));
@@ -392,7 +401,7 @@ export async function main(argv: string[]): Promise<number> {
             : prov.source === "import"
               ? `imported from ${prov.imported_from}${data.trust === "trusted" && trust === "review" ? " (changed since you approved it)" : ""}`
               : "written by you";
-        console.log(`${n}\n  ${data.description ?? ""}\n  ${source}; trust: ${trust}; used ${usage[n]?.uses ?? 0} time(s)\n`);
+        console.log(`${n}\n  ${typeof data.description === "string" ? data.description : ""}\n  ${source}; trust: ${trust}; used ${usage[n]?.uses ?? 0} time(s)\n`);
       }
       const archived = fs.existsSync(path.join(dir, "_archive")) ? fs.readdirSync(path.join(dir, "_archive")) : [];
       if (archived.length) console.log(`Archived (in Skills/_archive): ${archived.join(", ")}`);

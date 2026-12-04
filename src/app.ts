@@ -2,6 +2,7 @@ import path from "node:path";
 import { buildSystemPrompt } from "./agent/context.js";
 import { Calibration, contextBudget, conversationSize, type ContextBudget } from "./agent/budget.js";
 import { runTurn, toolSpecs, type TurnResult } from "./agent/loop.js";
+import { removeStaleImports } from "./learning/skills.js";
 import { renderTranscript } from "./learning/reflect.js";
 import { historyToKeep, recentHistory, Session } from "./agent/session.js";
 import { Bus } from "./kernel/bus.js";
@@ -31,7 +32,7 @@ import { builtinTools } from "./tools/builtin.js";
 import type { ToolContext } from "./tools/types.js";
 import { Learner } from "./learning/learner.js";
 import { recordSkillUse } from "./learning/curator.js";
-import { stampSkill } from "./learning/proposals.js";
+import { stampSkill, unstampedSkill } from "./learning/proposals.js";
 import { recordTurn } from "./eval/metrics.js";
 import { VaultHistory } from "./vault/git.js";
 import { VaultWatcher } from "./vault/watcher.js";
@@ -157,6 +158,8 @@ export class App {
     app.history = new VaultHistory(home.vault);
     await app.history.init();
     app.learner = new Learner(app);
+    // copies left by skill imports that never finished, for example after a crash
+    for (const name of removeStaleImports(home)) void app.bus.emit("log", { level: "info", message: `Removed an unfinished skill import: Skills/${name}` });
     if (app.config.backend.type === "auto") {
       await app.probeSandbox();
       if (app.sandbox.choice === "local") void app.bus.emit("log", { level: "warn", message: UNSANDBOXED_WARNING });
@@ -328,16 +331,27 @@ export class App {
     return this.conversation(this.defaultAgent + LOCAL_SUFFIX);
   }
 
-  /** Starts a conversation afresh at once. Use `resetWhenIdle` when a turn may be running in it. */
-  newSession(key: string = this.defaultAgent + LOCAL_SUFFIX): void {
-    const session = this.conversation(key);
+  /**
+   * Starts a conversation afresh at once. Use `resetWhenIdle` when a turn may be running in it.
+   * Pass the agent the conversation is routed to: without it a conversation not loaded yet would
+   * start as the default agent, with that agent's prompt and tools.
+   */
+  newSession(key: string = this.defaultAgent + LOCAL_SUFFIX, agent?: string): void {
+    // Loaded with what was saved, so turns not reviewed before a restart are still reviewed now.
+    const session = this.conversation(key, agent, true);
+    // the review takes its own copy of the messages, so clearing them right after loses nothing
     this.learner.beforeReset(session);
     session.reset();
+    if (agent && session.agentName !== agent) {
+      // The new conversation belongs to the agent asked for. The old one is cleared above, so nothing
+      // still holding it (a summary queued after its last turn) can save its turns back under this key.
+      this.sessions.set(key, new Session(this.home, key, agent));
+    }
   }
 
   /** Starts a conversation afresh once the turn running in it, if any, has finished. */
-  resetWhenIdle(key: string = this.defaultAgent + LOCAL_SUFFIX): Promise<void> {
-    return this.inLane(key, async () => this.newSession(key));
+  resetWhenIdle(key: string = this.defaultAgent + LOCAL_SUFFIX, agent?: string): Promise<void> {
+    return this.inLane(key, async () => this.newSession(key, agent));
   }
 
   conversations(): Session[] {
@@ -409,13 +423,18 @@ export class App {
       guard: this.guard,
       agentName: agent,
       userText,
-      wrote: (abs) => {
+      wrote: (abs, created) => {
         const rel = path.relative(this.home.vault, abs).split(path.sep).join("/");
         if (skillPath.test(rel)) {
+          // The agent's own skill: this write created it, or an earlier one did but could not stamp it.
+          const own = created || unstampedSkill(this.home, rel);
           try {
-            stampSkill(abs, { agent, session: sessionFile });
+            stampSkill(abs, { agent, session: sessionFile }, own);
+            if (own) unstampedSkill(this.home, rel, false);
           } catch {
-            // a skill file without readable properties is left as the agent wrote it
+            // A skill file without readable properties is left as the agent wrote it. If the agent created it,
+            // that is noted, so the next edit stamps it as the agent's and not as one the user wrote by hand.
+            if (own) unstampedSkill(this.home, rel, true);
           }
         }
         this.recordWrite(abs, turn);
@@ -524,8 +543,25 @@ export class App {
     return usesBundled && !this.opts.provider ? this.config.local_model.context_tokens : this.config.provider.context_tokens;
   }
 
+  /** The problem last logged for each skill file. */
+  private readonly skillProblems = new Map<string, string>();
+
+  /**
+   * The system prompt is rebuilt every turn, so a damaged skill is logged once rather than on every
+   * turn. Once it reads fine again it is forgotten, so breaking it again is reported again.
+   */
+  private noteSkillProblem(file: string, problem: string | null): void {
+    if (problem === null) {
+      this.skillProblems.delete(file);
+      return;
+    }
+    if (this.skillProblems.get(file) === problem) return;
+    this.skillProblems.set(file, problem);
+    void this.bus.emit("log", { level: "warn", message: problem });
+  }
+
   private systemFor(session: Session | undefined, agent: string): string {
-    const base = buildSystemPrompt(this.home, agent, this.backend.describe());
+    const base = buildSystemPrompt(this.home, agent, this.backend.describe(), (file, problem) => this.noteSkillProblem(file, problem));
     return session?.summary ? `${base}\n\n## Earlier in this conversation\n\n${session.summary}` : base;
   }
 
@@ -567,6 +603,10 @@ export class App {
     const old = session.history.slice(0, count > 0 ? count : session.history.length);
     // the summarising call has to fit the window too
     const room = Math.max(1500, Math.floor((budget.windowTokens - budget.reserveTokens - 400) * budget.charsPerToken) - session.summary.length);
+    // A new conversation can be started while the model writes (`newSession` does not wait): the
+    // session is cleared, or replaced when another agent takes the key. The summary describes the
+    // old conversation, so it must not land in the new one.
+    const resets = session.resets;
     const provider = await this.getProvider(agent);
     const result = await provider.chat(
       [
@@ -577,6 +617,10 @@ export class App {
     );
     const summary = result.content.replace(/<think>[\s\S]*?<\/think>/g, "").trim().slice(0, this.config.session.summary_max_chars);
     if (!summary) return; // nothing usable: the turns stay, and are simply left out when they do not fit
+    if (session.resets !== resets || this.sessions.get(session.key) !== session) {
+      void this.bus.emit("log", { level: "info", message: "Left out a summary of an earlier conversation: a new one was started while it was written." });
+      return;
+    }
     session.compact(count, summary);
   }
 
@@ -591,6 +635,8 @@ export class App {
     await Promise.all(this.registry.externals.map((p) => p.stop().catch(() => {})));
     await Promise.all(this.registry.mcp.map((c) => c.stop().catch(() => {})));
     this.localModel.stop();
+    // notes claimed for conversations that never got a message
+    for (const session of this.sessions.values()) session.release();
     this.memory.close();
   }
 }

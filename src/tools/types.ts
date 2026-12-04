@@ -17,8 +17,11 @@ export interface ToolContext {
   agentName: string;
   /** Text of the user's message for this turn. Used to tell user-referenced paths from agent-chosen ones. */
   userText: string;
-  /** Call after every write inside the home folder, so it is indexed and versioned. */
-  wrote(absPath: string): void;
+  /**
+   * Call after every write inside the home folder, so it is indexed and versioned.
+   * `created` says whether the write made a new file: an edit to a skill the user wrote must not be taken for one the agent wrote.
+   */
+  wrote(absPath: string, created: boolean): void;
   /** Call after reading a file, so skill use can be counted. */
   read?(absPath: string): void;
 }

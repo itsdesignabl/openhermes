@@ -10,7 +10,7 @@ export type UiEvent =
   | { type: "tool_finished"; name: string; ok: boolean; summary: string }
   | { type: "log"; level: string; message: string };
 
-export type Ask = (action: string, detail: string) => Promise<boolean | "always">;
+export type Ask = (action: string, detail: string, canAlways: boolean) => Promise<boolean | "always">;
 
 /** What `chat` and `ask` need from the agent, whether it runs in this process or in the gateway. */
 export interface Backend {
@@ -69,7 +69,7 @@ class LocalBackend implements Backend {
   close() { return this.app.stop(); }
 }
 
-class RemoteBackend implements Backend {
+export class RemoteBackend implements Backend {
   root: string;
   label: string;
   constructor(private client: GatewayClient, status: { home: string; model: string }) {
@@ -81,7 +81,8 @@ class RemoteBackend implements Backend {
       { text },
       (e) => {
         if (e.type === "approval") {
-          void ask(e.action, e.detail).then((approved) => this.client.post("/v1/approval", { id: e.id, approved }).catch(() => {}));
+          // an older gateway does not say whether "always" would be remembered, so go by the action
+          void ask(e.action, e.detail, e.always ?? /^(command\.|mcp\.)/.test(e.action)).then((approved) => this.client.post("/v1/approval", { id: e.id, approved }).catch(() => {}));
         } else onEvent(e as UiEvent);
       },
       signal,

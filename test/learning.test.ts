@@ -365,6 +365,75 @@ test("policies decide what a review may do: ask sends memory to the Inbox, deny 
   );
 });
 
+test("a suggestion with whitespace around its text is filed in the Inbox only once", async () => {
+  const origin = { agent: "main", session: "s" };
+  const long = "Works as a marine surveyor for the harbour office and leads the survey team on Mondays";
+  await withApp(
+    [],
+    async ({ app, home }) => {
+      fs.appendFileSync(v(home, "Memory/USER.md"), "- Lives in Oslo\n");
+      const proposals = [
+        { kind: "memory.add" as const, target: "user" as const, text: "Has two cats\n" },
+        { kind: "memory.replace" as const, target: "user" as const, old_text: "Lives in Oslo", new_text: "  Lives in Bergen\n" },
+      ];
+      for (let i = 0; i < 3; i++) await app.learner.process(proposals, origin);
+      assert.deepEqual(app.learner.pending().map((i) => i.title).sort(), ["Remember (user): Has two cats", 'Update memory (user): "Lives in Oslo" → "Lives in Bergen"'].sort());
+
+      // the same text with its words spaced differently is the same suggestion, also past the length of a title
+      const again = await app.learner.process(
+        [
+          { kind: "memory.add", target: "user", text: "Has  two\ncats" },
+          { kind: "memory.add", target: "user", text: long },
+          { kind: "memory.add", target: "user", text: long.replace(/ /g, "  ") },
+        ],
+        origin,
+      );
+      assert.deepEqual(again.skipped.map((x) => /already waiting in the Inbox/.test(x)), [true, true]);
+      assert.equal(app.learner.pending().length, 3);
+
+      // the text to replace is matched exactly when applied, so spacing there makes a different suggestion
+      await app.learner.process([{ kind: "memory.replace", target: "user", old_text: "Lives  in Oslo", new_text: "Lives in Bergen" }], origin);
+      assert.equal(app.learner.pending().length, 4);
+
+      // too short once trimmed, or a change to blank text: skipped with the reason, as written
+      const out = await app.learner.process(
+        [
+          { kind: "memory.add", target: "user", text: " ok " },
+          { kind: "memory.replace", target: "user", old_text: "Lives in Oslo", new_text: "   " },
+          { kind: "skill.patch", name: "weekly-report", old_text: "five bullet points", new_text: "\n  \n" },
+        ],
+        origin,
+      );
+      assert.deepEqual([out.applied.length, out.pending.length], [0, 0]);
+      assert.match(out.skipped[0]!, /^Remember \(user\):  ok  \(it is not valid without the surrounding whitespace: text:/);
+      assert.match(out.skipped[1]!, /the new text is blank/);
+      assert.match(out.skipped[2]!, /^Improve skill 'weekly-report' \(the new text is blank\)/);
+
+      // skill text keeps the indentation of its first line
+      const body = "\n\n    indented first line of the steps\n    and the second one\n  \n";
+      await app.learner.process([{ kind: "skill.create", name: "indented", description: "Keeps its indentation", body }], origin);
+      const skill = app.learner.pending().find((i) => i.proposal.kind === "skill.create")!;
+      assert.equal((skill.proposal as any).body, "    indented first line of the steps\n    and the second one");
+    },
+    { policies: { "memory.edit": "ask", "skill.edit": "ask" } },
+  );
+
+  // applied directly, a suggestion is used as written: " ok " is valid and saved as "ok"; a change to blank text is refused
+  await withApp([], async ({ app, home }) => {
+    fs.appendFileSync(v(home, "Memory/USER.md"), "- Lives in Oslo\n");
+    const out = await app.learner.process(
+      [
+        { kind: "memory.add", target: "user", text: " ok " },
+        { kind: "memory.replace", target: "user", old_text: "Lives in Oslo", new_text: " \n " },
+      ],
+      origin,
+    );
+    assert.equal(out.applied.length, 1);
+    assert.match(out.skipped[0]!, /the new text is blank/);
+    assert.match(read(home, "Memory/USER.md"), /- Lives in Oslo\n- ok\n/);
+  });
+});
+
 test("the agent cannot approve its own suggestions or write into the Inbox", async () => {
   await withApp(
     [
@@ -482,6 +551,45 @@ test("review can correct or remove a remembered fact and improve an existing ski
       },
     },
   );
+});
+
+test("forgetting the last entry of a file without a final line break removes it, also when given with its bullet", async () => {
+  for (const old_text of ["Has a dog named Rex", "- Has a dog named Rex"]) {
+    await withApp([], async ({ app, home }) => {
+      fs.writeFileSync(v(home, "Memory/USER.md"), "# User\n\n- Lives in Oslo\n- Has a dog named Rex");
+      const out = await app.learner.process([{ kind: "memory.replace", target: "user", old_text, new_text: "" }], { agent: "main", session: "s" });
+      assert.deepEqual([out.applied.length, out.skipped.length], [1, 0]);
+      assert.equal(read(home, "Memory/USER.md"), "# User\n\n- Lives in Oslo", old_text);
+    });
+  }
+  // entries whose own text starts with "*", "+" or "-" are removed whole, and so are numbered ones
+  for (const [file, old_text, expected] of [
+    ["- **Name**: Rex\n- Likes tea\n", "**Name**: Rex", "- Likes tea\n"],
+    ["- +47 555 1234\n- Likes tea\n", "+47 555 1234", "- Likes tea\n"],
+    ["- *important* thing\n- Likes tea\n", "*important* thing", "- Likes tea\n"],
+    ["- Likes tea\n- *important* thing", "- *important* thing", "- Likes tea"],
+    ["1. First\n2. Second\n", "2. Second", "1. First\n"],
+  ] as const) {
+    await withApp([], async ({ app, home }) => {
+      fs.writeFileSync(v(home, "Memory/USER.md"), file);
+      const out = await app.learner.process([{ kind: "memory.replace", target: "user", old_text, new_text: "" }], { agent: "main", session: "s" });
+      assert.equal(out.applied.length, 1, out.skipped.join("; "));
+      assert.equal(read(home, "Memory/USER.md"), expected, old_text);
+    });
+  }
+  // text given with its bullet that is only part of an entry is refused, and the file is left alone
+  await withApp([], async ({ app, home }) => {
+    fs.writeFileSync(v(home, "Memory/USER.md"), "- Has a dog and a cat\n");
+    const out = await app.learner.process([{ kind: "memory.replace", target: "user", old_text: "- Has a dog", new_text: "" }], { agent: "main", session: "s" });
+    assert.match(out.skipped[0]!, /starts with a bullet but is only part of an entry/);
+    assert.equal(read(home, "Memory/USER.md"), "- Has a dog and a cat\n");
+  });
+  // an entry given with its bullet in the middle of the file leaves no empty line behind
+  await withApp([], async ({ app, home }) => {
+    fs.writeFileSync(v(home, "Memory/USER.md"), "- Lives in Oslo\n- Has a dog\n- Likes tea\n");
+    await app.learner.process([{ kind: "memory.replace", target: "user", old_text: "- Has a dog", new_text: "" }], { agent: "main", session: "s" });
+    assert.equal(read(home, "Memory/USER.md"), "- Lives in Oslo\n- Likes tea\n");
+  });
 });
 
 test("skills the agent writes in a conversation are stamped; reading a skill counts as use; unapproved and archived skills are handled", async () => {

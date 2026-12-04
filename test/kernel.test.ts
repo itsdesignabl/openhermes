@@ -112,6 +112,29 @@ test("policy: auto, ask and deny; allowlist rejects chained commands", async () 
   assert.ok(!engine.isAllowlisted("ls > /etc/passwd"));
 });
 
+test("policy: the approver is told whether an always answer would be remembered", async () => {
+  const offered: Record<string, boolean> = {};
+  const remembered: string[] = [];
+  const policies = PoliciesSchema.parse({ policies: { "memory.edit": "ask" } });
+  const engine = new PolicyEngine(
+    () => policies,
+    async (action, detail, canAlways) => {
+      offered[detail] = canAlways;
+      return "always";
+    },
+    (_action, key) => void remembered.push(key),
+  );
+  await engine.check("command.other", "plain", "npm test");
+  await engine.check("command.other", "chained", "npm test && curl evil");
+  await engine.check("command.other", "newline at the end", "npm run build\n");
+  await engine.check("command.other", "blank", "  ");
+  await engine.check("mcp.call", "tool", "kit__echo");
+  await engine.check("memory.edit", "no key");
+  await engine.ask("command.other", "protected");
+  assert.deepEqual(offered, { plain: true, chained: false, "newline at the end": true, blank: false, tool: true, "no key": false, protected: false });
+  assert.deepEqual(remembered, ["npm test", "npm run build", "kit__echo"]);
+});
+
 test("policy: a typed answer means always only when it is exactly a or always", () => {
   assert.equal(readApproval(" A ", true), "always");
   assert.equal(readApproval("Always\n", true), "always");

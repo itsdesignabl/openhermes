@@ -11,7 +11,7 @@ import { Gateway } from "../src/gateway/gateway.js";
 import { Pairing } from "../src/gateway/pairing.js";
 import { heartbeatIsEmpty, loadJobs } from "../src/gateway/scheduler.js";
 import type { ChatMessage } from "../src/provider/openai.js";
-import { openBackend } from "../src/tui/backend.js";
+import { openBackend, RemoteBackend } from "../src/tui/backend.js";
 import { parseNote } from "../src/vault/frontmatter.js";
 import { ScriptedProvider, tempHome } from "./helpers.js";
 
@@ -432,6 +432,28 @@ test("approvals are asked in the chat: yes proceeds, no answer in time declines"
   });
 });
 
+test("approvals for a command that names the agent's settings do not offer always, which would only allow it once", async () => {
+  const read = { calls: [{ name: "run_command", args: { command: `node -e "require('fs').readFileSync('../vault/System/policies.md')"` } }] };
+  await withGateway([read, { content: "Read it." }, read, { content: "Read it again." }], async ({ gateway, chan }) => {
+    gateway.pairing.approve(gateway.pairing.request("fake", "42", "Ada")!);
+    const first = gateway.handleInbound(dm("read the policies"));
+    await chan.until(1);
+    assert.match(chan.sent[0]!.text, /^Approval needed \(command\.other\):\n.*settings, approvals or keys/s);
+    assert.match(chan.sent[0]!.text, /Reply yes or no\.$/);
+    await gateway.handleInbound(dm("always"));
+    assert.equal(chan.sent[1]!.text, "I am waiting for your decision on the request above. Reply yes or no.", "always is not taken as an answer");
+    await gateway.handleInbound(dm("yes"));
+    await first;
+    assert.equal(chan.sent.at(-1)!.text, "Read it.");
+
+    const second = gateway.handleInbound(dm("again"));
+    await chan.until(4);
+    assert.match(chan.sent[3]!.text, /^Approval needed/, "asked again");
+    await gateway.handleInbound(dm("no"));
+    await second;
+  });
+});
+
 // The smallest tool server: one tool, "echo", over stdio.
 const ECHO_MCP = `
 const rl = require("readline").createInterface({ input: process.stdin });
@@ -571,6 +593,79 @@ test("jobs: run when due, once per slot, deliver to their target; broken notes a
   );
 });
 
+test("a one-time job given a new time after it ran runs again at that time", async () => {
+  await withGateway([{ content: "First." }, { content: "Second." }], async ({ gateway, chan, provider, home }) => {
+    const note = path.join(home.vault, "Jobs", "reminder.md");
+    const base = Date.now() + 3_600_000;
+    const at = (minutes: number) => new Date(base + minutes * 60_000);
+    const iso = (d: Date) => new Date(d.getTime() - d.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+    const write = (d: Date) => fs.writeFileSync(note, `---\nat: ${iso(d)}\ntarget: fake:42\n---\n\nRemind me.\n`);
+
+    write(at(1));
+    await gateway.scheduler.tick(at(2));
+    assert.deepEqual(chan.texts(), ["First."]);
+    assert.equal(gateway.scheduler.describe(at(3))[0]!.next, "done");
+    await gateway.scheduler.tick(at(3));
+    assert.equal(provider.seen.length, 1, "it does not run twice for the same time");
+
+    write(at(10));
+    assert.equal(gateway.scheduler.describe(at(4))[0]!.next, new Date(iso(at(10))).toISOString(), "the new time is shown as next");
+    await gateway.scheduler.tick(at(5));
+    assert.equal(provider.seen.length, 1, "not before the new time");
+    await gateway.scheduler.tick(at(11));
+    assert.deepEqual(chan.texts(), ["First.", "Second."]);
+    assert.equal(gateway.scheduler.describe(at(12))[0]!.next, "done");
+  });
+});
+
+test("one-time jobs: moved earlier runs again, more than a day late is missed, a failed run is shown as failed", async () => {
+  await withGateway([{ content: "First." }, { content: "Moved." }, { content: "Broken." }, { content: "Old state." }], async ({ gateway, chan, provider, home }) => {
+    const note = path.join(home.vault, "Jobs", "reminder.md");
+    const base = Date.now() + 3_600_000;
+    const at = (minutes: number) => new Date(base + minutes * 60_000);
+    const iso = (d: Date) => new Date(d.getTime() - d.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+    const write = (d: Date) => fs.writeFileSync(note, `---\nat: ${iso(d)}\ntarget: fake:42\n---\n\nRemind me.\n`);
+    const next = (now: Date) => gateway.scheduler.describe(now)[0]!.next;
+
+    write(at(10));
+    await gateway.scheduler.tick(at(11));
+    assert.deepEqual(chan.texts(), ["First."]);
+    // moved to a time before that run: it has not run for this time yet
+    write(at(5));
+    assert.equal(next(at(12)), new Date(iso(at(5))).toISOString());
+    await gateway.scheduler.tick(at(12));
+    assert.deepEqual(chan.texts(), ["First.", "Moved."]);
+    assert.equal(next(at(13)), "done");
+
+    // more than a day in the past: missed, and not run
+    write(at(-2 * 24 * 60));
+    assert.equal(next(at(14)), "missed");
+    await gateway.scheduler.tick(at(14));
+    assert.equal(provider.seen.length, 2);
+
+    // a run that fails is shown as failed, and not tried again
+    write(at(20));
+    const send = chan.send;
+    chan.send = async () => {
+      throw new Error("the chat is down");
+    };
+    await gateway.scheduler.tick(at(21));
+    chan.send = send;
+    assert.equal(next(at(22)), "failed");
+    assert.match(gateway.scheduler.describe(at(22))[0]!.last, /\(failed\)$/);
+    await gateway.scheduler.tick(at(22));
+    assert.equal(provider.seen.length, 3);
+
+    // state saved before the run's time was kept: a run at or after the time counts
+    write(at(30));
+    (gateway.scheduler as any).state.jobs["reminder.md"] = { lastRun: at(31).getTime(), status: "delivered" };
+    assert.equal(next(at(32)), "done");
+    (gateway.scheduler as any).state.jobs["reminder.md"] = { lastRun: at(25).getTime(), status: "delivered" };
+    await gateway.scheduler.tick(at(32));
+    assert.equal(chan.texts().at(-1), "Old state.");
+  });
+});
+
 test("a scheduled run with nobody to ask declines anything that needs approval", async () => {
   await withGateway(
     [{ calls: [{ name: "run_command", args: { command: "node -e \"require('fs').writeFileSync('job.txt','x')\"" } }] }, { content: "Could not run it." }],
@@ -607,13 +702,13 @@ test("control API: token required, web pages refused, turn stream with approval,
       const answer = await backend.send(
         "do the thing",
         (e) => void events.push(e.type === "tool_finished" ? `${e.type}:${e.ok}` : e.type),
-        async (action) => {
-          asked.push(action);
+        async (action, _detail, canAlways) => {
+          asked.push(`${action} ${canAlways}`);
           return true;
         },
       );
       assert.equal(answer, "All done.");
-      assert.deepEqual(asked, ["command.other"]);
+      assert.deepEqual(asked, ["command.other true"], "the stream says always can be offered");
       assert.deepEqual(events, ["delta", "message", "tool_requested", "tool_finished:true", "delta", "message"]);
       assert.ok(fs.existsSync(path.join(home.workspace, "api.txt")));
       assert.equal((await backend.policies())["command.other"], "ask");
@@ -623,6 +718,32 @@ test("control API: token required, web pages refused, turn stream with approval,
       assert.equal(app.session.history.length, 0);
     },
   );
+});
+
+test("terminal chat through the gateway: always is offered as the gateway says, or by the action from an older gateway", async () => {
+  const approvals = [
+    { type: "approval", id: "1", action: "command.other", detail: "protected", always: false },
+    { type: "approval", id: "2", action: "mcp.call", detail: "tool", always: true },
+    { type: "approval", id: "3", action: "mcp.call", detail: "older gateway" },
+    { type: "approval", id: "4", action: "memory.edit", detail: "older, not a command" },
+  ];
+  const posted: unknown[] = [];
+  const client = {
+    async turn(_body: unknown, onEvent: (e: any) => void) {
+      approvals.forEach(onEvent);
+      await new Promise((r) => setTimeout(r, 10));
+      return "done";
+    },
+    async post(p: string, body: unknown) {
+      posted.push([p, body]);
+      return {};
+    },
+  };
+  const backend = new RemoteBackend(client as any, { home: "", model: "m" });
+  const offered: Record<string, boolean> = {};
+  await backend.send("hi", () => {}, async (_action, detail, canAlways) => ((offered[detail] = canAlways), true));
+  assert.deepEqual(offered, { protected: false, tool: true, "older gateway": true, "older, not a command": false });
+  assert.equal(posted.length, 4);
 });
 
 test("the gateway refuses to listen beyond this computer unless explicitly allowed, and stops cleanly", async () => {

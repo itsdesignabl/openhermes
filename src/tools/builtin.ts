@@ -5,7 +5,7 @@ import type { PolicyAction } from "../kernel/config.js";
 import { mentionsControlFiles } from "../kernel/guard.js";
 import { ContainmentError } from "../kernel/home.js";
 import { hasExecutableSteps } from "../learning/proposals.js";
-import { effectiveTrust } from "../learning/scanner.js";
+import { effectiveTrust, keepSkillTrust, skillProps } from "../learning/scanner.js";
 import { formatNote } from "../vault/frontmatter.js";
 import { defineTool, type Tool, type ToolContext } from "./types.js";
 
@@ -54,6 +54,34 @@ function writeAction(ctx: ToolContext, abs: string, texts: (string | undefined)[
     return isScript || hasScripts(skillDir) || runsCommands ? "skill.edit_executable" : "skill.edit";
   }
   return "vault.write";
+}
+
+/** True for the SKILL.md of a skill, by where the file really is. Its trust is the user's to raise, not the agent's. */
+function isSkillFile(ctx: ToolContext, abs: string): boolean {
+  const rel = path.relative(ctx.home.realpath(ctx.home.vault), ctx.home.realpath(abs)).split(path.sep).join("/");
+  return /^skills\/[^/]+\/skill\.md$/i.test(rel);
+}
+
+/** Refuses a SKILL.md whose properties cannot be read, before anyone is asked to approve the write. */
+function checkSkillProps(ctx: ToolContext, abs: string, content: string): void {
+  if (isSkillFile(ctx, abs)) skillProps(content);
+}
+
+/**
+ * What to write: for a SKILL.md, the content with its trust and provenance taken from the file as it was,
+ * and a sentence telling the agent when what it wrote there was not used, so it does not believe it approved the skill.
+ */
+function guardSkillTrust(ctx: ToolContext, abs: string, before: () => string | undefined, content: string): { text: string; note: string } {
+  if (!isSkillFile(ctx, abs)) return { text: content, note: "" };
+  const kept = keepSkillTrust(before(), content);
+  const name = path.basename(path.dirname(abs));
+  const note =
+    kept.changed === "review"
+      ? ` The skill is imported, so this change puts it back under review until the user approves it with: openhermes skills trust ${name}`
+      : kept.changed === "kept"
+        ? ` The skill's trust and provenance were kept as they were: only the user can approve a skill (openhermes skills trust ${name}).`
+        : "";
+  return { text: kept.text, note };
 }
 
 function hasScripts(dir: string): boolean {
@@ -119,11 +147,16 @@ const writeFile = defineTool({
   async run({ path: p, content }, ctx) {
     const abs = resolveUserPath(ctx, p);
     protectSystem(ctx, abs);
+    checkSkillProps(ctx, abs, content);
     const action = writeAction(ctx, abs, [fs.existsSync(abs) && fs.statSync(abs).isFile() ? fs.readFileSync(abs, "utf8") : undefined, content]);
     if (action) await ctx.policy.check(action, `write ${ctx.home.display(abs)}`);
-    writeAtomic(abs, content);
-    ctx.wrote(abs);
-    return `Wrote ${ctx.home.display(abs)} (${content.length} characters).`;
+    // the file as it is now, after any approval: the user may have approved or blocked the skill meanwhile
+    const before = () => (fs.existsSync(abs) ? fs.readFileSync(abs, "utf8") : undefined);
+    const created = !fs.existsSync(abs);
+    const { text, note } = guardSkillTrust(ctx, abs, before, content);
+    writeAtomic(abs, text);
+    ctx.wrote(abs, created);
+    return `Wrote ${ctx.home.display(abs)} (${text.length} characters).${note}`;
   },
 });
 
@@ -144,21 +177,22 @@ const editFile = defineTool({
     };
     // Fail early, before asking anyone for approval. The policy is chosen from the text before and after the edit.
     const current = find();
+    checkSkillProps(ctx, abs, current.replace(old_text, () => new_text));
     const action = writeAction(ctx, abs, [current, current.replace(old_text, () => new_text)]);
     if (action) await ctx.policy.check(action, `edit ${ctx.home.display(abs)}`);
     // Read again at the moment of writing: while approval was pending, the user or another
     // conversation may have changed the file, and that change must not be overwritten.
     const latest = find();
-    const next = latest.replace(old_text, () => new_text);
     // What is really written must not need more than what was approved: two edits that are plain on
     // their own can together open a code block to run.
     if (latest !== current) {
-      const now = writeAction(ctx, abs, [latest, next]);
+      const now = writeAction(ctx, abs, [latest, latest.replace(old_text, () => new_text)]);
       if (now && now !== action) await ctx.policy.check(now, `edit ${ctx.home.display(abs)}`);
     }
-    writeAtomic(abs, next);
-    ctx.wrote(abs);
-    return `Edited ${ctx.home.display(abs)}.`;
+    const { text, note } = guardSkillTrust(ctx, abs, () => latest, latest.replace(old_text, () => new_text));
+    writeAtomic(abs, text);
+    ctx.wrote(abs, false);
+    return `Edited ${ctx.home.display(abs)}.${note}`;
   },
 });
 
@@ -188,7 +222,8 @@ const memoryAdd = defineTool({
         : target === "user"
           ? path.join(ctx.home.vault, "Memory", "USER.md")
           : path.join(ctx.home.vault, "Memory", "Daily", `${today}.md`);
-    const current = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : target === "daily" ? `# ${today}\n` : "";
+    const existed = fs.existsSync(file);
+    const current = existed ? fs.readFileSync(file, "utf8") : target === "daily" ? `# ${today}\n` : "";
     const entry = target === "daily" ? `- ${new Date().toTimeString().slice(0, 5)} ${text.trim()}` : `- ${text.trim()}`;
     const next = current.replace(/\s*$/, "\n") + entry + "\n";
     const limit = target === "memory" ? cfg.memory_max_chars : target === "user" ? cfg.user_max_chars : Infinity;
@@ -198,7 +233,7 @@ const memoryAdd = defineTool({
       );
     }
     writeAtomic(file, next);
-    ctx.wrote(file);
+    ctx.wrote(file, !existed);
     return `Saved to ${ctx.home.display(file)}.`;
   },
 });
@@ -236,8 +271,8 @@ const importFile = defineTool({
         `Copy of \`${src}\`. The original was not changed and later changes to it are not reflected here.\n`,
       ),
     );
-    ctx.wrote(dest);
-    ctx.wrote(note);
+    ctx.wrote(dest, true);
+    ctx.wrote(note, true);
     return `Imported to ${ctx.home.display(dest)} (${files} file${files === 1 ? "" : "s"}). Read it with read_file or list_files using the path '${path.relative(ctx.home.vault, dest).split(path.sep).join("/")}'.`;
   },
 });
@@ -259,16 +294,102 @@ function measure(p: string): { bytes: number; files: number } {
   return { bytes, files };
 }
 
-/** A skill that has not been approved may be read, but nothing from its folder may be run. */
-function unapprovedSkillIn(ctx: ToolContext, command: string): string | null {
+/**
+ * A skill that has not been approved may be read, but nothing from its folder may be run.
+ *
+ * This is a check of the command's text, so it catches the plain ways of naming a skill's folder, not every
+ * way: a shell can build a path from variables, change folder first, or be handed a script that names it.
+ * Only the sandbox backend actually keeps a command away from those files.
+ */
+function unapprovedSkillIn(ctx: ToolContext, command: string): { name: string; pattern: string | null } | null {
   const dir = path.join(ctx.home.vault, "Skills");
   if (!fs.existsSync(dir)) return null;
-  const text = command.replace(/\\/g, "/").toLowerCase();
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (!entry.isDirectory() || !text.includes(`skills/${entry.name.toLowerCase()}`)) continue;
-    if (effectiveTrust(path.join(dir, entry.name, "SKILL.md")) !== "trusted") return entry.name;
+  const folders = fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name);
+  const trust = new Map<string, boolean>();
+  const unapproved = (name: string) => {
+    if (!trust.has(name)) trust.set(name, effectiveTrust(path.join(dir, name, "SKILL.md")) !== "trusted");
+    return trust.get(name)!;
+  };
+  for (const text of commandReadings(command)) {
+    for (const name of folders) if (text.includes(`skills/${name.toLowerCase()}`) && unapproved(name)) return { name, pattern: null };
+    // A pattern the shell expands ("Skill?/x", "Skills/*/run.js", "Skills/MAKE-R~1/run.js") names a folder the
+    // text never spells out. It is refused where it could stand for "skills/" followed by a skill waiting
+    // for approval.
+    for (const token of text.split(SEPARATORS)) {
+      const segments = token.split("/").map((seg) => ({ seg, glob: globRegex(seg) }));
+      const could = (i: number, name: string) => segments[i]!.seg === name || !!segments[i]!.glob?.test(name);
+      for (let i = 1; i < segments.length; i++) {
+        if (!segments[i - 1]!.glob && !segments[i]!.glob) continue;
+        if (!could(i - 1, "skills")) continue;
+        const name = folders.find((n) => could(i, n.toLowerCase()) && unapproved(n));
+        if (name) return { name, pattern: token };
+      }
+    }
   }
   return null;
+}
+
+/** What separates one path from the next in a command: spaces, and the characters of options, pipes and lists. */
+const SEPARATORS = /[\s=:;|&<>(),]+/;
+
+/** A path segment holding shell wildcards or a Windows short name ("MAKE-R~1"), as a pattern; null for a plain name. */
+function globRegex(segment: string): RegExp | null {
+  if (!/[*?[]|~\d/.test(segment)) return null;
+  let re = "";
+  for (let i = 0; i < segment.length; i++) {
+    const c = segment[i]!;
+    const set = c === "[" ? /^\[([!^]?)(\]?[^\]]*)\]/.exec(segment.slice(i)) : null;
+    if (c === "*") re += ".*";
+    else if (c === "?") re += ".";
+    else if (set) {
+      re += `[${set[1] ? "^" : ""}${set[2]!.replace(/[\\\]^]/g, "\\$&")}]`;
+      i += set[0].length - 1;
+    } else if (c === "~" && /\d/.test(segment[i + 1] ?? "")) {
+      re += ".*";
+      while (/\d/.test(segment[i + 1] ?? "")) i++;
+    } else re += c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+  return new RegExp(`^${re}$`);
+}
+
+/**
+ * The ways the command's text can be read as paths. A backslash is a folder separator on Windows but escapes
+ * the next character in a POSIX shell, so both readings are checked. In each, brace lists are expanded and
+ * paths are written the way the file system reads them: no quotes, no repeated slashes or "./" segments, and
+ * "x/../" resolved, so "Skills/./x", "Skills//x" and "Skills{/x,}" all read as "Skills/x".
+ */
+function commandReadings(command: string): string[] {
+  const text = command.replace(/["']/g, "").toLowerCase();
+  const out: string[] = [];
+  for (const reading of [text.replace(/\\/g, "/"), text.replace(/\\/g, "")]) {
+    // a range such as {1..3} could be any name, so it reads as a wildcard
+    for (const expanded of expandBraces(reading.replace(/\{[^{}]*\.\.[^{}]*\}/g, "*"))) out.push(normalisePaths(expanded));
+  }
+  return out;
+}
+
+/** "a{b,c}d" as "abd" and "acd", up to a limit. */
+function expandBraces(text: string, limit = 64): string[] {
+  const m = /\{([^{}]*,[^{}]*)\}/.exec(text);
+  if (!m) return [text];
+  const out: string[] = [];
+  for (const alt of m[1]!.split(",")) {
+    for (const t of expandBraces(text.slice(0, m.index) + alt + text.slice(m.index + m[0].length), limit)) {
+      if (out.length >= limit) return out;
+      out.push(t);
+    }
+  }
+  return out;
+}
+
+function normalisePaths(text: string): string {
+  const end = String.raw`(?=[\s/=:;|&<>(),]|$)`;
+  const dotdot = new RegExp(String.raw`(^|[\s/=:;|&<>(),])(?!\.\.${end})[^\s/=:;|&<>(),]+\/\.\.${end}\/?`, "g");
+  for (let before = ""; before !== text; ) {
+    before = text;
+    text = text.replace(/\/+/g, "/").replace(new RegExp(String.raw`\/\.${end}`, "g"), "").replace(dotdot, "$1");
+  }
+  return text;
 }
 
 const runCommand = defineTool({
@@ -278,7 +399,8 @@ const runCommand = defineTool({
   schema: z.object({ command: z.string().min(1), timeout_s: z.number().min(1).max(600).default(60) }),
   async run({ command, timeout_s }, ctx) {
     const blocked = unapprovedSkillIn(ctx, command);
-    if (blocked) throw new Error(`The skill '${blocked}' has not been approved by the user, so nothing from its folder may be run. Tell the user; they can approve it with: openhermes skills trust ${blocked}`);
+    if (blocked?.pattern) throw new Error(`The command uses a pattern near Skills/ ('${blocked.pattern}'), which is not allowed while the skill '${blocked.name}' is waiting for the user's approval. Name the files without wildcards, or tell the user; they can approve it with: openhermes skills trust ${blocked.name}`);
+    if (blocked) throw new Error(`The skill '${blocked.name}' has not been approved by the user, so nothing from its folder may be run. Tell the user; they can approve it with: openhermes skills trust ${blocked.name}`);
     const action: PolicyAction = ctx.policy.isAllowlisted(command) ? "command.allowlisted" : ctx.backend.sandboxed ? "command.sandboxed" : "command.other";
     const label = `run${ctx.backend.name === "local" ? "" : ` (${ctx.backend.name})`}: ${command}`;
     if (!ctx.backend.vaultWritable) {

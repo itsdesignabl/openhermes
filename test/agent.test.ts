@@ -362,6 +362,59 @@ test("the step limit ends a runaway loop with a final answer", async () => {
   });
 });
 
+test("tool calls the model makes on the last step anyway are not stored without results", async () => {
+  const steps = [
+    { calls: [{ name: "list_files", args: { path: "." } }] },
+    { content: "I listed the files.", calls: [{ name: "list_files", args: { path: "." } }] },
+    { content: "Hello again." },
+  ];
+  await withApp(steps, async ({ app, provider, home }) => {
+    fs.writeFileSync(path.join(home.vault, "System", "config.md"), "---\nagent_loop:\n  max_steps: 1\n---\n");
+    app.reloadConfig();
+    const result = await app.send("loop");
+    assert.equal(result.text, "I listed the files.");
+    assert.equal(provider.seen.at(-1)!.tools.length, 0, "the last call offers no tools");
+    const last = app.session.history.at(-1)!;
+    assert.deepEqual(last, { role: "assistant", content: "I listed the files." }, "the text stays, the calls do not");
+
+    await app.send("hi");
+    // every call the next request carries is answered, as OpenAI-style endpoints require
+    const sent = provider.seen.at(-1)!.messages;
+    const asked = sent.flatMap((m) => (m.role === "assistant" ? (m.tool_calls ?? []).map((c) => c.id) : []));
+    const answered = sent.flatMap((m) => (m.role === "tool" ? [m.tool_call_id] : []));
+    assert.deepEqual(asked, answered);
+  });
+});
+
+test("a last step of nothing but tool calls still gives an answer", async () => {
+  const steps = [{ calls: [{ name: "list_files", args: { path: "." } }] }, { calls: [{ name: "list_files", args: { path: "." } }] }];
+  await withApp(steps, async ({ app, home }) => {
+    fs.writeFileSync(path.join(home.vault, "System", "config.md"), "---\nagent_loop:\n  max_steps: 1\n---\n");
+    app.reloadConfig();
+    const result = await app.send("loop");
+    assert.match(result.text, /^I reached the limit of steps for one turn before finishing; nothing more was run\. Ask me to continue\.$/);
+    assert.deepEqual(app.session.history.at(-1), { role: "assistant", content: result.text });
+  });
+});
+
+test("tool calls without results in a saved conversation are left out of requests", async () => {
+  await withApp([{ content: "Hello." }], async ({ app, provider }) => {
+    const history = app.session.history;
+    history.push(
+      { role: "user", content: "list" },
+      { role: "assistant", content: "Listing.", tool_calls: [{ id: "a", name: "list_files", arguments: "{}" }, { id: "b", name: "list_files", arguments: "{}" }] },
+      { role: "tool", tool_call_id: "a", content: "x.md" },
+      { role: "assistant", content: "", tool_calls: [{ id: "c", name: "list_files", arguments: "{}" }] },
+    );
+    await app.send("hi");
+    const sent = provider.seen.at(-1)!.messages;
+    const asked = sent.flatMap((m) => (m.role === "assistant" ? (m.tool_calls ?? []).map((c) => c.id) : []));
+    assert.deepEqual(asked, ["a"], "only the answered call is sent");
+    assert.ok(sent.some((m) => m.role === "assistant" && m.content === "Listing."), "the text of the messages stays");
+    assert.equal(history[3]!.role === "assistant" && history[3]!.tool_calls?.length, 1, "the stored history is not changed");
+  });
+});
+
 test("a broken settings edit keeps the previous settings", async () => {
   await withApp([], async ({ app, home }) => {
     const events: any[] = [];

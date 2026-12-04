@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { Bus } from "../kernel/bus.js";
 import type { ChatMessage, Provider, ToolSpec } from "../provider/openai.js";
 import { conversationSize, fitConversation, isContextOverflow, toolsWireChars } from "./budget.js";
+import { keepEnds } from "../util/text.js";
 import type { HookRunner } from "../hooks/runner.js";
 import type { Tool, ToolContext } from "../tools/types.js";
 
@@ -63,6 +64,32 @@ export function toolSpecs(tools: Tool<any>[]): ToolSpec[] {
   });
 }
 
+const STEP_LIMIT_REPLY = "I reached the limit of steps for one turn before finishing; nothing more was run. Ask me to continue.";
+
+/**
+ * The history without tool calls that have no result. Conversations saved before the last step
+ * stopped storing them can hold such calls, and OpenAI-style endpoints reject every request
+ * that carries one. The stored history is left as it is.
+ */
+export function withoutUnansweredCalls(history: ChatMessage[]): ChatMessage[] {
+  let changed = false;
+  const out = history.map((m, i) => {
+    if (m.role !== "assistant" || !m.tool_calls?.length) return m;
+    const answered = new Set<string>();
+    for (let j = i + 1; j < history.length; j++) {
+      const r = history[j]!;
+      if (r.role !== "tool") break;
+      answered.add(r.tool_call_id);
+    }
+    const calls = m.tool_calls.filter((c) => answered.has(c.id));
+    if (calls.length === m.tool_calls.length) return m;
+    changed = true;
+    const { tool_calls, ...rest } = m;
+    return calls.length ? { ...rest, tool_calls: calls } : rest;
+  });
+  return changed ? out : history;
+}
+
 /** One user turn: call the model, run the tools it asks for, repeat until it answers in text. */
 export async function runTurn(o: TurnOptions): Promise<TurnResult> {
   const produced: ChatMessage[] = [{ role: "user", content: o.userText }];
@@ -76,6 +103,7 @@ export async function runTurn(o: TurnOptions): Promise<TurnResult> {
   const started = Date.now();
   const usage: TurnUsage = { modelCalls: 0, promptTokens: 0, completionTokens: 0, estimated: false, ms: 0, elided: 0, droppedTurns: 0 };
   let budget = o.budgetChars ?? Infinity;
+  const history = withoutUnansweredCalls(o.history);
   for (;;) {
     steps++;
     const lastStep = steps > o.maxSteps;
@@ -83,7 +111,7 @@ export async function runTurn(o: TurnOptions): Promise<TurnResult> {
       ? [{ role: "user", content: "You have reached the step limit. Stop using tools and tell me what you did and what remains." }]
       : [];
     const build = () => {
-      const fit = fitConversation(o.history, [...produced, ...nudge], budget);
+      const fit = fitConversation(history, [...produced, ...nudge], budget);
       usage.elided = Math.max(usage.elided, fit.elided);
       usage.droppedTurns = Math.max(usage.droppedTurns, fit.droppedTurns);
       return [{ role: "system", content: o.system } as ChatMessage, ...fit.messages];
@@ -121,11 +149,17 @@ export async function runTurn(o: TurnOptions): Promise<TurnResult> {
       usage.promptTokens += estimateTokens(messages, lastStep ? [] : specs);
       usage.completionTokens += Math.ceil((result.content.length + JSON.stringify(result.toolCalls).length) / 4);
     }
-    produced.push({ role: "assistant", content: result.content, ...(result.toolCalls.length ? { tool_calls: result.toolCalls } : {}) });
-    if (result.content) await o.bus.emit("assistant.message", { sessionId: o.sessionId, text: result.content });
+    // No tools were offered on the last step, but small models may ask for some anyway. They are not
+    // run, so they are not stored either: a call without its result makes OpenAI-style endpoints
+    // reject every later request in the conversation.
+    const calls = lastStep ? [] : result.toolCalls;
+    // A reply of nothing but those calls would leave the user with an empty answer.
+    const content = lastStep && result.toolCalls.length && !result.content.trim() ? STEP_LIMIT_REPLY : result.content;
+    produced.push({ role: "assistant", content, ...(calls.length ? { tool_calls: calls } : {}) });
+    if (content) await o.bus.emit("assistant.message", { sessionId: o.sessionId, text: content });
 
     if (result.toolCalls.length === 0 || lastStep) {
-      finalText = result.content;
+      finalText = content;
       break;
     }
 
@@ -162,9 +196,8 @@ export async function runTurn(o: TurnOptions): Promise<TurnResult> {
         output = `Error: ${(err as Error).message}`;
         if (args === undefined) await o.bus.emit("tool.requested", { sessionId: o.sessionId, id: call.id, name: call.name, args: call.arguments });
       }
-      if (output.length > o.maxToolOutputChars) {
-        output = output.slice(0, o.maxToolOutputChars) + `\n[truncated: ${output.length} characters in total]`;
-      }
+      // the start and the end are kept, since the end of a long result usually holds the error or the summary
+      output = keepEnds(output, o.maxToolOutputChars);
       produced.push({ role: "tool", tool_call_id: call.id, content: output });
       await o.bus.emit("tool.finished", {
         sessionId: o.sessionId,

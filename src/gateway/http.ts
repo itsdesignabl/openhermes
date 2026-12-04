@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import http from "node:http";
+import { listAgents } from "../kernel/config.js";
 import type { Gateway } from "./gateway.js";
 
 const MAX_BODY = 1024 * 1024;
@@ -66,7 +67,7 @@ export class GatewayHttp {
       case "GET /v1/conversation": {
         const key = url.searchParams.get("key") ?? `${app.defaultAgent}:local`;
         const messages = app
-          .conversation(key, undefined, true)
+          .conversation(key, this.agentOf(key), true)
           .history.filter((m) => (m.role === "user" || m.role === "assistant") && m.content.trim())
           .slice(-40)
           .map((m) => ({ role: m.role, text: m.content }));
@@ -93,7 +94,8 @@ export class GatewayHttp {
       }
       case "POST /v1/new": {
         const body = await readBody(req);
-        await app.resetWhenIdle(typeof body.conversation === "string" ? body.conversation : undefined);
+        const key = typeof body.conversation === "string" ? body.conversation : undefined;
+        await app.resetWhenIdle(key, typeof body.agent === "string" ? body.agent : this.agentOf(key));
         return json(res, 200, { ok: true });
       }
       case "POST /v1/approval": {
@@ -113,6 +115,15 @@ export class GatewayHttp {
       default:
         return json(res, 404, { error: "not found" });
     }
+  }
+
+  /**
+   * The agent a conversation key belongs to, read from its first part (`<agent>:<chat>`, `<agent>:job:<name>`)
+   * when that names an existing agent. Without it a conversation not loaded yet would start as the default agent.
+   */
+  private agentOf(key: string | undefined): string | undefined {
+    const prefix = key?.split(":")[0];
+    return prefix && listAgents(this.gateway.app.home).includes(prefix) ? prefix : undefined;
   }
 
   /** Runs one turn and streams what happens as one JSON object per line. */
@@ -147,16 +158,17 @@ export class GatewayHttp {
         agent,
         persist: body.persist === true,
         signal: abort.signal,
-        approver: (action, detail) =>
+        approver: (action, detail, canAlways) =>
           new Promise<boolean | "always">((resolve) => {
             const id = crypto.randomUUID();
             mine.add(id);
             this.approvals.set(id, (ok) => {
               mine.delete(id);
               this.approvals.delete(id);
-              resolve(ok);
+              // "always" where it was not offered counts as yes, once
+              resolve(ok === "always" && !canAlways ? true : ok);
             });
-            write({ type: "approval", id, action, detail });
+            write({ type: "approval", id, action, detail, always: canAlways });
           }),
       });
       write({ type: "done", text: result.text, steps: result.steps });

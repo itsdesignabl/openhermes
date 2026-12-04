@@ -107,6 +107,55 @@ test("telegram: receives direct and group messages, confirms them, and sends rep
   assert.equal(channel.state, "stopped");
 });
 
+test("telegram: mentions and group commands for the bot are found and removed; another bot whose name starts with ours is not ours", async () => {
+  const group = (id: number, text: string, entities?: unknown[]) => ({ update_id: id, message: { text, entities, chat: { id: -100, type: "group" }, from: { id: 43, username: "bob" } } });
+  const api = await fakeTelegram([
+    group(20, "@hermes_bot_backup please restart"),
+    group(21, "@hermes_bot_backup please restart", [{ type: "mention", offset: 0, length: 18 }]),
+    group(22, "ping @Hermes_Bot", [{ type: "mention", offset: 5, length: 11 }]),
+    group(23, "ping @hermes_bot"),
+    group(24, "write to me@hermes_bot.example"),
+    group(25, "/status@Hermes_Bot", [{ type: "bot_command", offset: 0, length: 18 }]),
+    group(26, "/status@hermes_bot now"),
+    group(27, "/status@hermes_bot_backup", [{ type: "bot_command", offset: 0, length: 25 }]),
+    group(28, "*so* @hermes_bot hi", [{ type: "bold", offset: 0, length: 4 }]),
+    group(29, "@hermes_bot, look  at this", []),
+    group(30, "hey @hermes_bot  there"),
+    group(31, "café@hermes_bot"),
+    { update_id: 32, message: { caption: "@hermes_bot what is this?", caption_entities: [{ type: "mention", offset: 0, length: 11 }], photo: [], chat: { id: -100, type: "group" }, from: { id: 43, username: "bob" } } },
+  ]);
+  const { ctx, inbound, until } = context({ telegram: { enabled: true, api_base: api.url } }, { telegram_bot_token: "GOOD" });
+  const channel = new TelegramChannel(ctx);
+  try {
+    await channel.start();
+    await until(() => inbound.length === 13);
+    assert.deepEqual(
+      inbound.map((m) => [m.text, m.mentioned]),
+      [
+        ["@hermes_bot_backup please restart", false],
+        ["@hermes_bot_backup please restart", false],
+        ["ping", true],
+        ["ping", true],
+        ["write to me@hermes_bot.example", false],
+        // a group command addressed to the bot keeps the command and loses the name
+        ["/status", true],
+        ["/status now", true],
+        ["/status@hermes_bot_backup", false],
+        // entities that say nothing about the bot: the text is still searched
+        ["*so* hi", true],
+        // a leading "@name," and the space left by a mention go too
+        ["look  at this", true],
+        ["hey there", true],
+        ["café@hermes_bot", false],
+        ["what is this?", true],
+      ],
+    );
+  } finally {
+    await channel.stop();
+    await api.close();
+  }
+});
+
 test("telegram: a rejected or missing token stops the channel with a clear reason instead of retrying forever", async () => {
   const api = await fakeTelegram([]);
   try {
@@ -132,7 +181,7 @@ test("telegram: a rejected or missing token stops the channel with a clear reaso
 });
 
 /** A stand-in for the Discord gateway (WebSocket) and REST API. */
-async function fakeDiscord(opts: { closeWith?: number } = {}) {
+async function fakeDiscord(opts: { closeWith?: number; afterReady?: (ws: { send(data: string): void }, connection: number) => void } = {}) {
   const rest: { path: string; auth: string; body: any }[] = [];
   const frames: any[] = [];
   let connections = 0;
@@ -163,6 +212,7 @@ async function fakeDiscord(opts: { closeWith?: number } = {}) {
       if (p.op === 2) {
         if (opts.closeWith) return ws.close(opts.closeWith);
         ws.send(JSON.stringify({ op: 0, t: "READY", s: 1, d: { user: { id: "999", username: "hermes" }, session_id: "s" } }));
+        opts.afterReady?.(ws, n);
         if (n === 1) {
           const msg = (d: any, s: number) => ws.send(JSON.stringify({ op: 0, t: "MESSAGE_CREATE", s, d }));
           msg({ content: "hello", channel_id: "dm1", author: { id: "42", username: "ada", global_name: "Ada" } }, 2);
@@ -245,4 +295,72 @@ test("discord: a rejected token or a disabled intent stops the channel with the 
   const channel = new DiscordChannel(none.ctx);
   await channel.start();
   assert.match(channel.state, /no bot token\. Run: openhermes secret set discord_bot_token/);
+});
+
+test("discord: a token that cannot be read at a reconnect is waited for with backoff, without crashing the process", async () => {
+  const uncaught: unknown[] = [];
+  const onUncaught = (err: unknown) => uncaught.push(err);
+  process.on("uncaughtException", onUncaught);
+  const secrets: Record<string, string> = { discord_bot_token: "TOKEN" };
+  // The token goes away (removed, or the key store cannot be read right now) before the server asks for a reconnect.
+  const srv = await fakeDiscord({ afterReady: (_ws, n) => n === 1 && delete secrets.discord_bot_token });
+  const { ctx, logs, until } = context({ discord: { enabled: true, api_base: srv.apiBase, gateway_url: srv.gatewayUrl } }, secrets);
+  const channel = new DiscordChannel(ctx);
+  try {
+    await channel.start();
+    await until(() => /no bot token/.test(channel.state));
+    assert.match(channel.state, /no bot token\. Run: openhermes secret set discord_bot_token/);
+    const failedAt = Date.now();
+    // Retried with the usual backoff (1s, then 2s), not in a tight loop, and the reason is logged once.
+    await until(() => srv.connections() === 3);
+    assert.ok(Date.now() - failedAt >= 1500, "waited for the backoff before trying again");
+    await new Promise((r) => setTimeout(r, 100));
+    assert.match(channel.state, /no bot token/);
+    assert.equal(logs.filter((l) => l.includes("no bot token")).length, 1, "logged once, not on every retry");
+
+    secrets.discord_bot_token = "TOKEN"; // readable again
+    await until(() => channel.state === "connected");
+    assert.equal(srv.frames.filter((f) => f.op === 2).at(-1).d.token, "TOKEN");
+    assert.deepEqual(uncaught, []);
+  } finally {
+    process.off("uncaughtException", onUncaught);
+    await channel.stop();
+    await srv.close();
+  }
+});
+
+test("discord: a malformed gateway message is treated as a broken connection, not a crash", async () => {
+  const srv = await fakeDiscord({ afterReady: (ws, n) => n === 1 && ws.send("null") });
+  const { ctx, logs, until } = context({ discord: { enabled: true, api_base: srv.apiBase, gateway_url: srv.gatewayUrl } }, { discord_bot_token: "T" });
+  const channel = new DiscordChannel(ctx);
+  try {
+    await channel.start();
+    await until(() => srv.connections() === 2 && channel.state === "connected");
+    assert.ok(logs.some((l) => l.startsWith("warn: Discord could not handle a gateway message")));
+  } finally {
+    await channel.stop();
+    await srv.close();
+  }
+});
+
+test("discord: a message that fails to be handled is dropped on its own, keeping the connection", async () => {
+  const srv = await fakeDiscord();
+  const { ctx, inbound, logs, until } = context({ discord: { enabled: true, api_base: srv.apiBase, gateway_url: srv.gatewayUrl } }, { discord_bot_token: "T" });
+  const deliver = ctx.onMessage;
+  ctx.onMessage = (m) => {
+    if (m.text === "hello") throw new Error("boom");
+    deliver(m);
+  };
+  const channel = new DiscordChannel(ctx);
+  try {
+    await channel.start();
+    await until(() => inbound.length === 1);
+    assert.equal(inbound[0]!.text, "lunch?", "the next message on the same connection still arrives");
+    assert.equal(srv.connections(), 1);
+    assert.ok(logs.includes("warn: Discord could not handle a message: boom"));
+    assert.ok(!logs.some((l) => l.includes("gateway message")), "the connection was not dropped");
+  } finally {
+    await channel.stop();
+    await srv.close();
+  }
 });

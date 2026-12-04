@@ -41,7 +41,7 @@ const HELP = `openhermes <command> [options]
   skills                   List skills with where they came from and how often they were used
   skills import <folder>   Copy in a skill from elsewhere; it is scanned and waits for your approval
   skills trust <name>      Approve an imported skill (also: skills scan <name>, skills block <name>)
-  eval [--only <text>]     Run the tool-calling test against the configured model
+  eval [--only <a,b>]      Run the tool-calling test against the configured model
   bench                    Measure whether learned skills make repeated tasks cheaper
         --trials <n>         runs per task type and arm (default 3)
         --only <a,b>         only task types whose name contains one of these

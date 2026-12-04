@@ -4,7 +4,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { App } from "../src/app.js";
 import { toolSpecs } from "../src/agent/loop.js";
-import { runEval } from "../src/eval/toolcalling.js";
+import { CASES, runEval } from "../src/eval/toolcalling.js";
 import { builtinTools } from "../src/tools/builtin.js";
 import { ScriptedProvider, tempHome } from "./helpers.js";
 
@@ -455,6 +455,27 @@ test("evaluation harness scores cases and stays inside the home folder", async (
     const fail = await runEval(home, { provider: lazy, only: "write a file" });
     assert.deepEqual([fail.passed, fail.total], [0, 1]);
     assert.ok(fs.existsSync(path.join(home.data, "eval")));
+    await assert.rejects(runEval(home, { provider: lazy, only: "nosuchcase" }), (err: Error) => {
+      assert.match(err.message, /^No case matches 'nosuchcase'\. Available: /);
+      for (const c of CASES) assert.ok(err.message.includes(c.name), c.name);
+      return true;
+    });
+    // a list, matched without regard to case, like bench's --only
+    const two = await runEval(home, { provider: new ScriptedProvider([{ content: "4" }, { content: "4" }]), only: "WRITE A FILE, Answer Without" });
+    assert.deepEqual(two.results.map((x) => x.name).sort(), ["answer without tools", "write a file"]);
+    // a case whose setup throws is a failed case, and the others still run and are reported
+    const seed = CASES.find((c) => c.name === "read a file")!.seed;
+    CASES.find((c) => c.name === "read a file")!.seed = () => {
+      throw new Error("seed broke");
+    };
+    try {
+      const broken = await runEval(home, { provider: new ScriptedProvider([{ content: "4" }]), only: "read a file,answer without" });
+      assert.deepEqual(broken.results.map((x) => [x.name, x.ok, x.error]).sort(), [["answer without tools", true, undefined], ["read a file", false, "seed broke"]]);
+    } finally {
+      CASES.find((c) => c.name === "read a file")!.seed = seed;
+    }
+    const runs = fs.readdirSync(path.join(home.data, "eval"));
+    assert.ok(runs.every((r) => fs.existsSync(path.join(home.data, "eval", r, "report.json"))), "every run wrote its report");
   } finally {
     cleanup();
   }

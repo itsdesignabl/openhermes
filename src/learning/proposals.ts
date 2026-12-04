@@ -157,6 +157,8 @@ export function applyProposal(home: Home, config: Config, p: Proposal, origin: P
       const file = memoryFile(home, p.target);
       const current = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
       if (current.split(p.old_text).length !== 2) throw new ProposalError("the text to change was not found exactly once");
+      // A change to text that is only whitespace is not a removal; a removal has empty new text.
+      if (p.new_text && !p.new_text.trim()) throw new ProposalError("the new text is blank");
       let next: string;
       if (p.new_text.trim()) next = current.replace(p.old_text, () => p.new_text.replace(/\s+/g, " ").trim());
       else {

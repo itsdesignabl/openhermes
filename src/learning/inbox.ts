@@ -35,31 +35,55 @@ function splitContent(p: Proposal): { fields: Record<string, unknown>; content: 
   return { fields, content: text };
 }
 
+/**
+ * The content as the note holds it. Memory text is trimmed. Skill text keeps the indentation of its first line,
+ * which may start a code block or a nested list: only blank lines around it and spaces at its very end go.
+ */
+function tidyContent(kind: unknown, content: string): string {
+  return kind === "skill.create" || kind === "skill.patch" ? content.replace(/^(?:[ \t]*\r?\n)+/, "").trimEnd() : content.trim();
+}
+
 function joinContent(fields: Record<string, unknown>, content: string): unknown {
   const kind = fields.kind;
-  const text = content.trim();
+  const text = tidyContent(kind, content);
   if (kind === "skill.create") return { ...fields, body: text };
   if (kind === "skill.patch" || kind === "memory.replace") return { ...fields, new_text: text };
   return { ...fields, text };
 }
 
 /**
- * The proposal as it reads back from its Inbox note, where the content is trimmed.
- * Describing and filing this form keeps a suggestion that only differs in surrounding whitespace from being filed twice.
- * Returns the reason instead when the trimmed proposal is no longer valid.
+ * The proposal as it reads back from its Inbox note, where the content is tidied (see tidyContent).
+ * Filing this form, and comparing it, keeps a suggestion that only differs in surrounding whitespace from being filed twice.
+ * Returns the reason instead when the tidied proposal is no longer valid.
  */
 export function asFiled(p: Proposal): Proposal | string {
-  // a change to text that is only whitespace would read back as Forget, which is not what was suggested
-  if (p.kind === "memory.replace" && p.new_text && !p.new_text.trim()) return "the new text is blank";
+  // A change to text that is only whitespace would read back as empty text, which removes the old text instead.
+  if ((p.kind === "memory.replace" || p.kind === "skill.patch") && p.new_text && !p.new_text.trim()) return "the new text is blank";
   const { fields, content } = splitContent(p);
   const parsed = ProposalSchema.safeParse(joinContent(fields, content));
   if (!parsed.success) return `it is not valid without the surrounding whitespace: ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`;
   return parsed.data;
 }
 
-/** What two suggestions are compared by: their title, with runs of whitespace counted as one space, as memory stores them. */
-export function titleKey(title: string): string {
-  return title.replace(/\s+/g, " ").trim();
+/**
+ * What two waiting suggestions are compared by. Built from the proposal, not its shortened title. Text that memory
+ * stores with its whitespace evened out is compared that way; text that must match exactly (old_text) is compared as is.
+ * A skill has at most one waiting improvement, as before.
+ */
+export function waitingKey(p: Proposal): string {
+  const even = (s: string) => s.replace(/\s+/g, " ").trim();
+  switch (p.kind) {
+    case "memory.add":
+      return JSON.stringify([p.kind, p.target, even(p.text)]);
+    case "memory.replace":
+      return JSON.stringify([p.kind, p.target, p.old_text, even(p.new_text)]);
+    case "entity.note":
+      return JSON.stringify([p.kind, p.name, even(p.text)]);
+    case "skill.create":
+      return JSON.stringify([p.kind, skillSlug(p.name), even(p.description)]);
+    case "skill.patch":
+      return JSON.stringify([p.kind, skillSlug(p.name)]);
+  }
 }
 
 export function inboxDir(home: Home): string {
@@ -84,7 +108,7 @@ export function createInboxNote(home: Home, p: Proposal, origin: ProposalOrigin,
     p.kind === "skill.patch" || p.kind === "memory.replace" ? `\nText to be replaced:\n\n> ${String((p as any).old_text).split("\n").join("\n> ")}\n` : "",
     MARKER,
     "",
-    content.trim(),
+    tidyContent(p.kind, content),
     "",
   ].join("\n");
   writeAtomic(file, formatNote({ type: "proposal", status: "pending", id, ...fields, agent: origin.agent, session: origin.session, created }, body));

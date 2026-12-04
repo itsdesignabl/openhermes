@@ -3,6 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { autostartStatus, describeVersion, setAutostart, update, versionInfo } from "../src/install.js";
+import { Home } from "../src/kernel/home.js";
+import { main } from "../src/main.js";
 import { extractZip, filesUnder, readZip, writeZip } from "../src/util/zip.js";
 import { launcherPath, writeLauncher } from "../src/vault/layout.js";
 import { tempHome } from "./helpers.js";
@@ -131,6 +133,11 @@ test("autostart: can be switched on, reports which home it is for, and off again
     const other = tempHome();
     try {
       assert.equal(autostartStatus(other.home, o).forThisHome, false);
+      // switching off another installation leaves this one's entry in place
+      const left = setAutostart(other.home, false, o);
+      assert.equal(left.enabled, true);
+      assert.equal(left.forThisHome, false);
+      assert.equal(autostartStatus(home, o).forThisHome, true);
     } finally {
       other.cleanup();
     }
@@ -140,6 +147,164 @@ test("autostart: can be switched on, reports which home it is for, and off again
     try {
       setAutostart(home, false, o);
     } catch {}
+    if (saved === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = saved;
+    cleanup();
+  }
+});
+
+test("autostart on Linux: a home path with $, `, \\, a quote, a newline or % is escaped in the desktop file and still recognised", { skip: process.platform !== "linux" }, () => {
+  const { outside, cleanup } = tempHome();
+  const saved = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = path.join(outside, "config");
+  const o = { name: `OpenHermesTest${process.pid}`, node: "/usr/bin/node", cli: "/opt/cli.js" };
+  try {
+    for (const name of ["$HOME", "back\\slash", "100%", "tick`s", 'say "hi"', "new\nline\tand tab", "all $HOME \\ % ` %f"]) {
+      const home = new Home(path.join(outside, name, "oh"));
+      const on = setAutostart(home, true, o);
+      assert.equal(on.forThisHome, true, name);
+      assert.equal(on.command, `"/usr/bin/node" "/opt/cli.js" gateway start --home "${home.root}"`);
+      assert.equal(autostartStatus(new Home(path.join(outside, "oh")), o).forThisHome, false);
+    }
+    // an entry written by the old code, for a path with %% in it, is still recognised
+    const legacy = new Home(path.join(outside, "50%%", "$x"));
+    const file = path.join(outside, "config", "autostart", `${o.name.toLowerCase()}.desktop`);
+    fs.writeFileSync(file, `[Desktop Entry]\nExec="/usr/bin/node" "/opt/cli.js" gateway start --home "${legacy.root.replace(/[\\$`]/g, "\\$&")}"\n`);
+    assert.equal(autostartStatus(legacy, o).forThisHome, true);
+    assert.equal(autostartStatus(legacy, o).command, `"/usr/bin/node" "/opt/cli.js" gateway start --home "${legacy.root}"`);
+    setAutostart(new Home(path.join(outside, "all $HOME \\ % ` %f", "oh")), true, o);
+
+    // the last entry, as the desktop-entry spec wants it: \\ for a backslash at the string level,
+    // a backslash before $, ` and \ inside quotes, and %% for a literal %
+    const exec = /^Exec=(.*)$/m.exec(fs.readFileSync(path.join(outside, "config", "autostart", `${o.name.toLowerCase()}.desktop`), "utf8"))![1];
+    assert.equal(exec, `"/usr/bin/node" "/opt/cli.js" gateway start --home "${outside}/all \\\\$HOME \\\\\\\\ %% \\\\\` %%f/oh"`);
+    setAutostart(new Home(path.join(outside, 'q"\n', "oh")), true, o);
+    const quoted = /^Exec=(.*)$/m.exec(fs.readFileSync(file, "utf8"))![1];
+    assert.equal(quoted, `"/usr/bin/node" "/opt/cli.js" gateway start --home "${outside}/q\\\\"\\n/oh"`);
+  } finally {
+    if (saved === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = saved;
+    cleanup();
+  }
+});
+
+test("autostart off from another installation leaves the entry and says so", { skip: process.platform !== "linux" }, async () => {
+  const a = tempHome();
+  const b = tempHome();
+  const saved = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = path.join(a.outside, "config");
+  const lines: string[] = [];
+  const log = console.log;
+  console.log = (...x: unknown[]) => void lines.push(x.join(" "));
+  try {
+    await main(["autostart", "on", "--home", a.home.root]);
+    assert.equal(await main(["autostart", "off", "--home", b.home.root]), 0);
+    assert.equal(lines.at(-1), `The startup entry belongs to a different home folder (${a.home.root}); left as it is. To remove it, run \`openhermes autostart off --home '${a.home.root}'\`.`);
+    await main(["autostart", "status", "--home", a.home.root]);
+    assert.match(lines.at(-1)!, /^The gateway starts when you log in\./);
+    await main(["autostart", "off", "--home", a.home.root]);
+    assert.equal(lines.at(-1), "The gateway does not start when you log in.");
+  } finally {
+    console.log = log;
+    if (saved === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = saved;
+    a.cleanup();
+    b.cleanup();
+  }
+});
+
+test("autostart off: an entry is this home's however the path is spelled, and a deleted home's entry is removed", { skip: process.platform !== "linux" }, async () => {
+  const { outside, cleanup } = tempHome();
+  const saved = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = path.join(outside, "config");
+  const o = { name: `OpenHermesTest${process.pid}` };
+  const lines: string[] = [];
+  const log = console.log;
+  console.log = (...x: unknown[]) => void lines.push(x.join(" "));
+  try {
+    // a $ in the path is escaped in the desktop file; off must still see the entry as its own
+    const dollar = new Home(path.join(outside, "a$HOME", "oh"));
+    fs.mkdirSync(dollar.runtime, { recursive: true });
+    const on = setAutostart(dollar, true, o);
+    assert.equal(on.forThisHome, true);
+    assert.equal(on.home, dollar.root);
+    assert.equal(setAutostart(dollar, false, o).enabled, false);
+
+    // the same folder reached through a symbolic link
+    fs.symlinkSync(path.join(outside, "a$HOME"), path.join(outside, "link"));
+    setAutostart(dollar, true, o);
+    assert.equal(setAutostart(new Home(path.join(outside, "link", "oh")), false, o).enabled, false);
+
+    // a home whose program folder is away for a moment (during an update) keeps its entry
+    const updating = new Home(path.join(outside, "updating"));
+    fs.mkdirSync(updating.vault, { recursive: true });
+    setAutostart(updating, true, o);
+    const kept = setAutostart(new Home(path.join(outside, "other")), false, o);
+    assert.equal(kept.enabled, true);
+    assert.equal(kept.removedStale, undefined);
+    assert.equal(autostartStatus(updating, o).forThisHome, true);
+
+    // an entry for a home folder that was deleted is removed, and the user is told
+    const gone = new Home(path.join(outside, "gone", "oh"));
+    setAutostart(gone, true, o);
+    const other = new Home(path.join(outside, "other"));
+    const st = setAutostart(other, false, o);
+    assert.equal(st.enabled, false);
+    assert.equal(st.removedStale, gone.root);
+
+    setAutostart(gone, true); // the name main uses, in the temporary config folder
+    await main(["autostart", "off", "--home", other.root]);
+    assert.equal(lines.at(-1), `Removed the startup entry for ${gone.root}, which no longer holds an OpenHermes installation.`);
+  } finally {
+    console.log = log;
+    if (saved === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = saved;
+    cleanup();
+  }
+});
+
+test("autostart off: another home's old-format entry is read the way that finds its folder, and kept when unsure", { skip: process.platform !== "linux" }, async () => {
+  const { outside, cleanup } = tempHome();
+  const saved = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = path.join(outside, "config");
+  const o = { name: `OpenHermesTest${process.pid}` };
+  const file = path.join(outside, "config", "autostart", `${o.name.toLowerCase()}.desktop`);
+  // what the code before the escaping fix wrote: a backslash before $, ` and \, and % as it is
+  const oldEntry = (root: string) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, `[Desktop Entry]\nExec="/usr/bin/node" "/opt/cli.js" gateway start --home "${root.replace(/[\\$`]/g, "\\$&")}"\n`);
+  };
+  const lines: string[] = [];
+  const log = console.log;
+  console.log = (...x: unknown[]) => void lines.push(x.join(" "));
+  try {
+    const other = new Home(path.join(outside, "me"));
+    // the installation exists: the old reading finds it, so its entry stays
+    const live = new Home(path.join(outside, "50%%", "oh"));
+    fs.mkdirSync(live.vault, { recursive: true });
+    oldEntry(live.root);
+    const kept = setAutostart(other, false, o);
+    assert.equal(kept.enabled, true);
+    assert.equal(kept.home, live.root);
+    assert.equal(kept.removedStale, undefined);
+
+    // neither reading exists: unsure, so it is left
+    oldEntry(path.join(outside, "gone 7%%", "oh"));
+    const unsure = setAutostart(other, false, o);
+    assert.equal(unsure.enabled, true);
+    assert.equal(unsure.unsure, true);
+
+    // both readings agree and the folder is gone: removed as before
+    oldEntry(path.join(outside, "gone $x", "oh"));
+    assert.equal(setAutostart(other, false, o).removedStale, path.join(outside, "gone $x", "oh"));
+
+    // the command to remove it is quoted for the shell
+    setAutostart(new Home(path.join(outside, "it's $HOME")), true);
+    fs.mkdirSync(path.join(outside, "it's $HOME", "vault"), { recursive: true });
+    await main(["autostart", "off", "--home", other.root]);
+    assert.ok(lines.at(-1)!.endsWith(`run \`openhermes autostart off --home '${outside}/it'\\''s $HOME'\`.`), lines.at(-1));
+  } finally {
+    console.log = log;
     if (saved === undefined) delete process.env.XDG_CONFIG_HOME;
     else process.env.XDG_CONFIG_HOME = saved;
     cleanup();

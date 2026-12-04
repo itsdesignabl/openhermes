@@ -4,7 +4,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { App } from "../src/app.js";
 import { Calibration, contextBudget, conversationSize, fitConversation, isContextOverflow, toolsWireChars } from "../src/agent/budget.js";
-import { historyToKeep, recentHistory } from "../src/agent/session.js";
+import { historyToKeep, recentHistory, Session } from "../src/agent/session.js";
 import { toolSpecs } from "../src/agent/loop.js";
 import { main } from "../src/main.js";
 import type { ChatMessage, ChatResult, Provider, ToolSpec } from "../src/provider/openai.js";
@@ -99,6 +99,40 @@ test("a newest turn that is over the kept slice is still the part a summary must
   assert.equal(keep.at(-1)!.content, "Read.");
   assert.equal(history.length - keep.length, 2, "only the earlier turn is eligible to be replaced");
   assert.deepEqual(historyToKeep(history, 100_000), history, "a conversation that fits is left untouched");
+});
+
+test("local conversations of two agents started in the same second keep apart", () => {
+  const { home, cleanup } = tempHome();
+  try {
+    const mainChat = new Session(home, "main:local", "main");
+    // the note is claimed on disk at once, so another process starting a conversation now sees it taken
+    assert.equal(fs.statSync(mainChat.file).size, 0);
+    const workChat = new Session(home, "work:local", "work");
+    assert.notEqual(mainChat.id, workChat.id);
+    assert.notEqual(mainChat.file, workChat.file);
+    assert.match(mainChat.id, /^\d{4}-\d\d-\d\d-\d\d-\d\d-\d\d$/, "a single conversation keeps its plain time stamp");
+    mainChat.append([user("for main")], true);
+    workChat.append([user("for work")], false);
+    assert.match(fs.readFileSync(mainChat.file, "utf8"), /^---\nagent: main[\s\S]*# Session [\s\S]*for main/, "the claimed note gets its heading with the first message");
+    assert.ok(!fs.readFileSync(mainChat.file, "utf8").includes("for work"));
+    assert.match(fs.readFileSync(workChat.file, "utf8"), /agent: work[\s\S]*for work/);
+    assert.equal(path.basename(workChat.file), `${workChat.id}.md`);
+
+    // a conversation that never got a message leaves no empty note
+    const unused = new Session(home, "other:local", "other");
+    const claimed = unused.file;
+    unused.reset();
+    assert.ok(!fs.existsSync(claimed) || claimed === unused.file);
+    unused.release();
+    assert.ok(!fs.existsSync(unused.file));
+
+    // a resumed conversation takes its id from its note's name
+    const resumed = new Session(home, "main:local", "main", { resume: true });
+    assert.equal(resumed.file, mainChat.file);
+    assert.equal(resumed.id, mainChat.id);
+  } finally {
+    cleanup();
+  }
 });
 
 test("overflow errors from different model servers are recognised", () => {

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { App } from "../src/app.js";
-import { recentHistory } from "../src/agent/session.js";
+import { Session, recentHistory } from "../src/agent/session.js";
 import { chunkText, type Channel } from "../src/channels/types.js";
 import { findGateway } from "../src/gateway/client.js";
 import { nextRun, parseCron, parseDuration, withinHours } from "../src/gateway/cron.js";
@@ -12,6 +12,7 @@ import { Pairing } from "../src/gateway/pairing.js";
 import { heartbeatIsEmpty, loadJobs } from "../src/gateway/scheduler.js";
 import type { ChatMessage } from "../src/provider/openai.js";
 import { openBackend } from "../src/tui/backend.js";
+import { parseNote } from "../src/vault/frontmatter.js";
 import { ScriptedProvider, tempHome } from "./helpers.js";
 
 class FakeChannel implements Channel {
@@ -264,6 +265,151 @@ test("routing sends a chat to its bound agent, with that agent's persona, tools 
   );
 });
 
+/** An agent `work` limited to read_file, with its own persona; chats from peer 1 are routed to it. */
+function workAgent(home: App["home"]) {
+  setConfig(home, { routing: { bindings: [{ channel: "fake", peer: 1, agent: "work" }] } });
+  fs.mkdirSync(path.join(home.vault, "Agents", "work"));
+  fs.writeFileSync(path.join(home.vault, "Agents", "work", "SOUL.md"), "You are a terse work assistant.");
+  fs.writeFileSync(path.join(home.vault, "Agents", "work", "agent.md"), "---\ntools: [read_file]\n---\n");
+}
+
+test("a scheduled job runs as its own agent, with that agent's persona and tools only", async () => {
+  await withGateway(
+    [{ content: "job done" }],
+    async ({ gateway, app, provider }) => {
+      await gateway.runScheduled({ kind: "job", name: "daily", agent: "work", prompt: "run", target: "none" });
+      assert.match((provider.seen[0]!.messages[0] as any).content, /terse work assistant/);
+      assert.deepEqual(provider.seen[0]!.tools.map((t) => t.name), ["read_file"]);
+      assert.equal(app.conversation("work:job:daily").agentName, "work");
+    },
+    workAgent,
+  );
+});
+
+test("/new in a chat routed to another agent keeps that agent, even before the chat is loaded", async () => {
+  await withGateway(
+    [{ content: "work reply" }],
+    async ({ gateway, app, provider }) => {
+      gateway.pairing.approve(gateway.pairing.request("fake", "1", "x")!);
+      // nothing has loaded this chat's conversation yet, as after a restart
+      await gateway.handleInbound(dm("/new", "1"));
+      assert.equal(app.conversation("work:fake:1").agentName, "work");
+      await gateway.handleInbound(dm("hi", "1"));
+      assert.match((provider.seen[0]!.messages[0] as any).content, /terse work assistant/);
+      assert.deepEqual(provider.seen[0]!.tools.map((t) => t.name), ["read_file"]);
+    },
+    workAgent,
+  );
+});
+
+test("/new for a conversation loaded under the wrong agent moves it to the routed agent, and the old turns stay gone", async () => {
+  await withGateway(
+    [{ content: "old reply" }],
+    async ({ gateway, app, home }) => {
+      gateway.pairing.approve(gateway.pairing.request("fake", "1", "x")!);
+      const key = "work:fake:1";
+      // loaded and saved under the default agent, as an earlier version did
+      await app.send("old secret", { conversation: key, persist: true });
+      const old = app.conversation(key);
+      assert.equal(old.agentName, "main");
+      await gateway.handleInbound(dm("/new", "1"));
+      assert.equal(app.conversation(key).agentName, "work");
+      // work still holding the old conversation saves it, as a summary queued after its last turn would
+      old.compact(0, "summary of the old conversation");
+      old.markReflected();
+      const resumed = new Session(home, key, "work", { resume: true });
+      assert.deepEqual(resumed.history, [], "a restart does not bring the old conversation back");
+      assert.equal(resumed.summary, "");
+    },
+    workAgent,
+  );
+});
+
+test("control API: starting afresh or reading a conversation keeps the agent named in its key", async () => {
+  await withGateway(
+    [],
+    async ({ home, app }) => {
+      const client = (await findGateway(home))!;
+      await client.get(`/v1/conversation?key=${encodeURIComponent("work:obsidian")}`);
+      assert.equal(app.conversation("work:obsidian").agentName, "work");
+      await client.post("/v1/new", { conversation: "work:telegram:7" });
+      assert.equal(app.conversation("work:telegram:7").agentName, "work");
+      await client.post("/v1/new", { conversation: "shared:1", agent: "work" });
+      assert.equal(app.conversation("shared:1").agentName, "work");
+      await client.post("/v1/new", { conversation: "nobody:1" });
+      assert.equal(app.conversation("nobody:1").agentName, "main", "a prefix that is no agent falls back to the default");
+    },
+    workAgent,
+  );
+});
+
+test("a job firing again while its last run is still going waits for it instead of clearing it", async () => {
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  const seen: string[][] = [];
+  let calls = 0;
+  const { home, cleanup } = tempHome();
+  setConfig(home, {});
+  const provider = {
+    async chat(messages: ChatMessage[]) {
+      seen.push(messages.filter((m) => m.role === "user").map((m) => m.content));
+      if (calls++ === 0) await held;
+      return { content: `reply ${calls}`, toolCalls: [] };
+    },
+  };
+  const app = await App.start(home, { provider, watch: false });
+  const gateway = new Gateway(app);
+  await gateway.start({ scheduler: false });
+  try {
+    const job = (prompt: string) => gateway.runScheduled({ kind: "job", name: "daily", agent: "main", prompt, target: "none" });
+    const first = job("first");
+    while (!seen.length) await new Promise((r) => setImmediate(r));
+    const second = job("second");
+    await new Promise((r) => setTimeout(r, 20));
+    release();
+    await Promise.all([first, second]);
+    assert.deepEqual(seen, [["first"], ["second"]], "the second run starts afresh, after the first has finished");
+  } finally {
+    await gateway.stop();
+    await app.stop();
+    cleanup();
+  }
+});
+
+test("/new right after a restart still reviews the turns not reviewed before it", async () => {
+  const { home, cleanup } = tempHome();
+  setConfig(home, {});
+  const run = async (steps: Steps, fn: (g: Gateway, app: App, p: ScriptedProvider) => Promise<void>) => {
+    const provider = new ScriptedProvider(steps);
+    const app = await App.start(home, { provider, watch: false });
+    const gateway = new Gateway(app);
+    await gateway.start({ scheduler: false });
+    gateway.channels.set("fake", new FakeChannel());
+    try {
+      await fn(gateway, app, provider);
+    } finally {
+      await gateway.stop();
+      await app.stop();
+    }
+  };
+  try {
+    await run([{ content: "a" }, { content: "b" }], async (g) => {
+      g.pairing.approve(g.pairing.request("fake", "1", "x")!);
+      await g.handleInbound(dm("first", "1"));
+      await g.handleInbound(dm("second", "1"));
+    });
+    await run([{ content: "DONE" }], async (g, app, p) => {
+      await g.handleInbound(dm("/new", "1"));
+      await app.idle();
+      const review = p.seen.find((s) => /reviewing a finished conversation/.test((s.messages[0] as any).content));
+      assert.ok(review, "the saved turns are reviewed");
+      assert.match(review!.messages[1]!.content, /USER: first[\s\S]*USER: second/);
+    });
+  } finally {
+    cleanup();
+  }
+});
+
 test("approvals are asked in the chat: yes proceeds, no answer in time declines", async () => {
   const cmd = (file: string) => ({ calls: [{ name: "run_command", args: { command: `node -e "require('fs').writeFileSync('${file}','x')"` } }] });
   await withGateway([cmd("yes.txt"), { content: "Ran it." }, cmd("late.txt"), { content: "Did not run." }], async ({ gateway, chan, home, provider }) => {
@@ -284,6 +430,49 @@ test("approvals are asked in the chat: yes proceeds, no answer in time declines"
     assert.match(provider.lastToolOutputs().at(-1)!, /the user declined/);
     assert.ok(chan.texts().includes("No answer, so I did not do it."));
   });
+});
+
+// The smallest tool server: one tool, "echo", over stdio.
+const ECHO_MCP = `
+const rl = require("readline").createInterface({ input: process.stdin });
+const send = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
+rl.on("line", (line) => {
+  const r = JSON.parse(line);
+  if (r.id === undefined) return;
+  const ok = (result) => send({ jsonrpc: "2.0", id: r.id, result });
+  if (r.method === "initialize") return ok({ protocolVersion: r.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "echo", version: "1" } });
+  if (r.method === "tools/list") return ok({ tools: [{ name: "echo", description: "Echo", inputSchema: { type: "object" } }] });
+  if (r.method === "tools/call") return ok({ content: [{ type: "text", text: "echo: " + r.params.arguments.text }] });
+  send({ jsonrpc: "2.0", id: r.id, error: { code: -32601, message: "unknown method" } });
+});
+`;
+
+test("approvals for tool-server tools offer always in the chat, and always adds the tool to the allowlist", async () => {
+  const use = (text: string) => ({ calls: [{ name: "kit__echo", args: { text } }] });
+  await withGateway(
+    [use("one"), { content: "Used it." }, use("two"), { content: "Used it again." }],
+    async ({ gateway, chan, home, provider }) => {
+      gateway.pairing.approve(gateway.pairing.request("fake", "42", "Ada")!);
+      const first = gateway.handleInbound(dm("use the tool"));
+      await chan.until(1);
+      assert.match(chan.sent[0]!.text, /^Approval needed \(mcp\.call\):\nuse echo from the tool server 'kit'/);
+      assert.match(chan.sent[0]!.text, /Reply yes or no, or always to allow this tool from now on\.$/);
+      await gateway.handleInbound(dm("always"));
+      await first;
+      assert.equal(provider.lastToolOutputs().at(-1), "echo: one");
+      assert.equal(chan.sent.at(-1)!.text, "Used it.");
+      const policies = parseNote<any>(fs.readFileSync(path.join(home.vault, "System", "policies.md"), "utf8")).data;
+      assert.deepEqual(policies.mcp_allowlist, ["kit__echo"]);
+
+      await gateway.handleInbound(dm("again"));
+      assert.equal(provider.lastToolOutputs().at(-1), "echo: two", "not asked a second time");
+      assert.ok(!chan.texts().slice(2).some((t) => t.startsWith("Approval needed")));
+    },
+    (home) => {
+      fs.writeFileSync(path.join(home.runtime, "echo-mcp.cjs"), ECHO_MCP);
+      setConfig(home, { mcp_servers: [{ name: "kit", command: ["node", path.join(home.runtime, "echo-mcp.cjs")] }] });
+    },
+  );
 });
 
 test("heartbeat: skipped while the checklist is empty, silent on HEARTBEAT_OK, delivered otherwise", async () => {

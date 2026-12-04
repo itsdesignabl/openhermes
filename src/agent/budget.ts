@@ -2,6 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 import type { ChatMessage, ToolSpec } from "../provider/openai.js";
 
+// It lives with the client, which needs it too; the agent loop reads it from here.
+export { isContextOverflow } from "../provider/openai.js";
+
 /** How the model's context window is divided for one turn. */
 export interface ContextBudget {
   windowTokens: number;
@@ -152,10 +155,4 @@ export class Calibration {
       // measuring must never break a turn
     }
   }
-}
-
-/** Whether an error from the model endpoint says the prompt did not fit. */
-export function isContextOverflow(err: unknown): boolean {
-  const text = String((err as Error)?.message ?? err).toLowerCase();
-  return /context (size|length|window)|n_ctx|too many tokens|maximum context|exceeds? the (available )?context|prompt is too long|context_length_exceeded/.test(text);
 }

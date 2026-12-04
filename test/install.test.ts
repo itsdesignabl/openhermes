@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { autostartStatus, describeVersion, PACKAGE_FILES, setAutostart, update, versionInfo } from "../src/install.js";
+import { autostartStatus, describeVersion, setAutostart, update, versionInfo } from "../src/install.js";
+import { PACKAGE_FILES, PACKAGE_FOLDERS } from "../src/package-files.js";
 import { extractZip, filesUnder, readZip, writeZip } from "../src/util/zip.js";
 import { launcherPath, STARTER_NOTES, writeLauncher } from "../src/vault/layout.js";
 import { tempHome } from "./helpers.js";
@@ -55,13 +56,29 @@ test("package: the program folder has every doc the starter notes and the packag
   // tests run from dist/test, two folders below the source tree
   const root = path.resolve(import.meta.dirname, "..", "..");
   for (const name of PACKAGE_FILES) assert.ok(fs.existsSync(path.join(root, name)), `${name} is in the source tree`);
-  // up to and including the extension, so a full stop after the name is not taken along
-  const docs = (text: string) => text.match(/\bdocs\/[\w-]+(?:\/[\w-]+)*\.\w+/g) ?? [];
-  assert.deepEqual(docs("See docs/PLUGINS.md."), ["docs/PLUGINS.md"]);
-  const texts = [...Object.values(STARTER_NOTES), ...PACKAGE_FILES.filter((f) => f.endsWith(".md")).map((f) => fs.readFileSync(path.join(root, f), "utf8"))];
+  // Up to and including the extension, so a full stop after the name is not taken along; with / or \;
+  // and not inside a web address, where docs/ is some other site's folder.
+  const docs = (text: string) => (text.match(/(?<![\w/.:-])docs[/\\][\w-]+(?:[/\\][\w-]+)*\.\w+/g) ?? []).map((d) => d.replace(/\\/g, "/"));
+  assert.deepEqual(docs("See docs/PLUGINS.md. Or docs\\INSTALL-WINDOWS.md, not https://example.com/docs/x.md"), ["docs/PLUGINS.md", "docs/INSTALL-WINDOWS.md"]);
+  const markdown = PACKAGE_FILES.filter((f) => f.endsWith(".md"));
+  const texts = [...Object.values(STARTER_NOTES), ...markdown.map((f) => fs.readFileSync(path.join(root, f), "utf8"))];
   const mentioned = new Set(texts.flatMap(docs));
   assert.ok(mentioned.has("docs/PLUGINS.md") && mentioned.has("docs/INSTALL-WINDOWS.md"));
   for (const doc of mentioned) assert.ok(PACKAGE_FILES.includes(doc), `${doc} is packaged`);
+
+  // relative links inside the packaged Markdown files lead to something in the package
+  const packaged = (rel: string) =>
+    PACKAGE_FILES.includes(rel) || PACKAGE_FOLDERS.some((d) => rel.startsWith(`${d}/`) && fs.existsSync(path.join(root, rel)));
+  let links = 0;
+  for (const f of markdown) {
+    for (const [, target] of fs.readFileSync(path.join(root, f), "utf8").matchAll(/\]\(([^)\s#]+)(?:#[^)]*)?\)/g)) {
+      if (/^[a-z]+:/i.test(target!)) continue;
+      const rel = path.posix.normalize(path.posix.join(path.posix.dirname(f), target!));
+      assert.ok(packaged(rel), `${f} links to ${target}, which is not in the package`);
+      links++;
+    }
+  }
+  assert.ok(links >= 4, "the README's and the plugin guide's links were found");
 });
 
 /** A stand-in release package whose program records how it was called. */

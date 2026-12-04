@@ -118,14 +118,10 @@ export type UpdateOptions = {
 };
 
 /**
- * The single files from the source tree that go into a release package (scripts/package.mjs), next to
- * dist/, examples/ and the libraries. The docs are there because System/config.md and the README point to them.
- */
-export const PACKAGE_FILES = ["package.json", "package-lock.json", "LICENSE", "README.md", "uninstall.ps1", "docs/PLUGINS.md", "docs/INSTALL-WINDOWS.md"];
-
-/**
- * What only exists in a source tree. Not carried into a release package's folder from the old one;
- * what the new package has of it (docs/PLUGINS.md) comes with the package.
+ * What only exists in a source tree. Not carried into a release package's folder from the old one.
+ * The docs a package needs (docs/PLUGINS.md and docs/INSTALL-WINDOWS.md, see PACKAGE_FILES) come with
+ * the new package instead; anything else in runtime/docs, including files the user put there, is
+ * not carried over on update.
  */
 const SOURCE_ONLY = new Set([".git", ".github", ".gitignore", "src", "test", "docs", "scripts", "obsidian-plugin", "tsconfig.json", "release", "install.ps1"]);
 

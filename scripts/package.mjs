@@ -11,16 +11,17 @@ const notBuilt = () => {
   console.error("Run `npm run build` first.");
   process.exit(1);
 };
-// Only a missing file means the program was not built; any other error is a real problem and is shown as it is.
-const built = (file) =>
-  import(new URL(`../dist/src/${file}`, import.meta.url).href).catch((err) => {
-    if (err?.code === "ERR_MODULE_NOT_FOUND") notBuilt();
+// Only the built file itself missing means the program was not built; any other error, such as a
+// library it needs, is a real problem and is shown as it is.
+const built = (file) => {
+  const url = new URL(`../dist/src/${file}`, import.meta.url);
+  return import(url.href).catch((err) => {
+    if (err?.code === "ERR_MODULE_NOT_FOUND" && (err.url === url.href || String(err.message).includes(`'${fileURLToPath(url)}'`))) notBuilt();
     throw err;
   });
+};
 const { writeZip, filesUnder } = await built("util/zip.js");
-const { PACKAGE_FILES } = await built("install.js");
-// a dist built before PACKAGE_FILES existed
-if (!Array.isArray(PACKAGE_FILES)) notBuilt();
+const { PACKAGE_FILES, PACKAGE_FOLDERS } = await built("package-files.js");
 
 const out = path.join(root, "release");
 const stage = path.join(out, "stage");
@@ -31,7 +32,7 @@ for (const name of PACKAGE_FILES) {
   fs.mkdirSync(path.dirname(path.join(stage, name)), { recursive: true });
   fs.copyFileSync(path.join(root, name), path.join(stage, name));
 }
-fs.cpSync(path.join(root, "examples"), path.join(stage, "examples"), { recursive: true });
+for (const name of PACKAGE_FOLDERS) fs.cpSync(path.join(root, name), path.join(stage, name), { recursive: true });
 fs.cpSync(path.join(root, "dist"), path.join(stage, "dist"), {
   recursive: true,
   filter: (src) => !["test", "obsidian-plugin"].includes(path.relative(path.join(root, "dist"), src).split(path.sep)[0]),

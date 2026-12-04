@@ -51,10 +51,10 @@ const RUN_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 export type AutostartOptions = { name?: string; node?: string; cli?: string };
 export type AutostartState = { enabled: boolean; command: string; where: string; forThisHome: boolean };
 
-function autostartCommand(home: Home, o: AutostartOptions): string {
+function autostartCommand(home: Home, o: AutostartOptions, quote = (arg: string) => `"${arg}"`): string {
   const node = o.node ?? nodeProgram(home);
   const cli = o.cli ?? path.join(home.runtime, "dist", "src", "cli.js");
-  return `"${node}" "${cli}" gateway start --home "${home.root}"`;
+  return `${quote(node)} ${quote(cli)} gateway start --home ${quote(home.root)}`;
 }
 
 function desktopFile(name: string): string {
@@ -62,17 +62,29 @@ function desktopFile(name: string): string {
   return path.join(config, "autostart", `${name.toLowerCase()}.desktop`);
 }
 
-// A desktop file's Exec value is unescaped twice: first as a string (where "\\" stands for one backslash),
-// then as a command line, where a backslash inside quotes takes away the meaning of $, ` and \.
-// A literal % is written %% because %f, %u and the like are filled in by the launcher.
-function toExec(command: string): string {
-  return command.replace(/[\\$`]/g, "\\$&").replace(/\\/g, "\\\\").replace(/%/g, "%%");
+// A desktop file's Exec value is unescaped twice: first as a string (where "\\" stands for one backslash
+// and "\n", "\t", "\r" for those characters), then as a command line, where a backslash inside quotes
+// takes away the meaning of ", $, ` and \. A literal % is written %% because %f, %u and the like are
+// filled in by the launcher.
+function quoteForExec(arg: string): string {
+  return `"${arg.replace(/[\\$`"]/g, "\\$&")}"`;
 }
 
-/** Reverses toExec. */
+/** Applies the string-level escaping to a command whose arguments went through quoteForExec. */
+function toExec(command: string): string {
+  const escapes: Record<string, string> = { "\\": "\\\\", "\n": "\\n", "\t": "\\t", "\r": "\\r" };
+  return command.replace(/[\\\n\t\r]/g, (c) => escapes[c]!).replace(/%/g, "%%");
+}
+
+/** Reverses toExec and quoteForExec. */
 function fromExec(exec: string): string {
   const unescaped = exec.replace(/\\(.)/g, (m, c: string) => ({ s: " ", n: "\n", t: "\t", r: "\r", "\\": "\\" })[c] ?? m);
   return unescaped.replace(/\\([\\$`"])/g, "$1").replace(/%%/g, "%");
+}
+
+/** How entries were read before toExec: one backslash before $, ` and \, and % left as it is. */
+function fromOldExec(exec: string): string {
+  return exec.replace(/\\([\\$`])/g, "$1");
 }
 
 function requireSupported(): void {
@@ -93,7 +105,11 @@ export function autostartStatus(home: Home, o: AutostartOptions = {}): Autostart
   } else {
     where = desktopFile(name);
     try {
-      command = fromExec(/^Exec=(.*)$/m.exec(fs.readFileSync(where, "utf8"))?.[1] ?? "");
+      const exec = /^Exec=(.*)$/m.exec(fs.readFileSync(where, "utf8"))?.[1] ?? "";
+      command = fromExec(exec);
+      // an entry written by an older version that only reads right the old way, such as one with %% in its path
+      const old = fromOldExec(exec);
+      if (!command.includes(`"${home.root}"`) && old.includes(`"${home.root}"`)) command = old;
     } catch {}
   }
   return { enabled: !!command, command, where, forThisHome: command.includes(`"${home.root}"`) };
@@ -111,7 +127,7 @@ export function setAutostart(home: Home, on: boolean, o: AutostartOptions = {}):
     const file = desktopFile(name);
     if (on) {
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(file, `[Desktop Entry]\nType=Application\nName=OpenHermes gateway\nComment=Starts the OpenHermes gateway when you log in\nExec=${toExec(autostartCommand(home, o))}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n`);
+      fs.writeFileSync(file, `[Desktop Entry]\nType=Application\nName=OpenHermes gateway\nComment=Starts the OpenHermes gateway when you log in\nExec=${toExec(autostartCommand(home, o, quoteForExec))}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n`);
     } else fs.rmSync(file, { force: true });
   }
   return autostartStatus(home, o);

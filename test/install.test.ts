@@ -147,23 +147,34 @@ test("autostart: can be switched on, reports which home it is for, and off again
   }
 });
 
-test("autostart on Linux: a home path with $, `, \\ or % is escaped in the desktop file and still recognised", { skip: process.platform !== "linux" }, () => {
+test("autostart on Linux: a home path with $, `, \\, a quote, a newline or % is escaped in the desktop file and still recognised", { skip: process.platform !== "linux" }, () => {
   const { outside, cleanup } = tempHome();
   const saved = process.env.XDG_CONFIG_HOME;
   process.env.XDG_CONFIG_HOME = path.join(outside, "config");
   const o = { name: `OpenHermesTest${process.pid}`, node: "/usr/bin/node", cli: "/opt/cli.js" };
   try {
-    for (const name of ["$HOME", "back\\slash", "100%", "tick`s", "all $HOME \\ % ` %f"]) {
+    for (const name of ["$HOME", "back\\slash", "100%", "tick`s", 'say "hi"', "new\nline\tand tab", "all $HOME \\ % ` %f"]) {
       const home = new Home(path.join(outside, name, "oh"));
       const on = setAutostart(home, true, o);
       assert.equal(on.forThisHome, true, name);
       assert.equal(on.command, `"/usr/bin/node" "/opt/cli.js" gateway start --home "${home.root}"`);
       assert.equal(autostartStatus(new Home(path.join(outside, "oh")), o).forThisHome, false);
     }
+    // an entry written by the old code, for a path with %% in it, is still recognised
+    const legacy = new Home(path.join(outside, "50%%", "$x"));
+    const file = path.join(outside, "config", "autostart", `${o.name.toLowerCase()}.desktop`);
+    fs.writeFileSync(file, `[Desktop Entry]\nExec="/usr/bin/node" "/opt/cli.js" gateway start --home "${legacy.root.replace(/[\\$`]/g, "\\$&")}"\n`);
+    assert.equal(autostartStatus(legacy, o).forThisHome, true);
+    assert.equal(autostartStatus(legacy, o).command, `"/usr/bin/node" "/opt/cli.js" gateway start --home "${legacy.root}"`);
+    setAutostart(new Home(path.join(outside, "all $HOME \\ % ` %f", "oh")), true, o);
+
     // the last entry, as the desktop-entry spec wants it: \\ for a backslash at the string level,
     // a backslash before $, ` and \ inside quotes, and %% for a literal %
     const exec = /^Exec=(.*)$/m.exec(fs.readFileSync(path.join(outside, "config", "autostart", `${o.name.toLowerCase()}.desktop`), "utf8"))![1];
     assert.equal(exec, `"/usr/bin/node" "/opt/cli.js" gateway start --home "${outside}/all \\\\$HOME \\\\\\\\ %% \\\\\` %%f/oh"`);
+    setAutostart(new Home(path.join(outside, 'q"\n', "oh")), true, o);
+    const quoted = /^Exec=(.*)$/m.exec(fs.readFileSync(file, "utf8"))![1];
+    assert.equal(quoted, `"/usr/bin/node" "/opt/cli.js" gateway start --home "${outside}/q\\\\"\\n/oh"`);
   } finally {
     if (saved === undefined) delete process.env.XDG_CONFIG_HOME;
     else process.env.XDG_CONFIG_HOME = saved;

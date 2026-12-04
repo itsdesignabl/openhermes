@@ -2,6 +2,7 @@ import { Box, Static, Text, render, useApp, useInput } from "ink";
 import { useEffect, useRef, useState } from "react";
 import { openBackend, type Backend } from "./backend.js";
 import type { Home } from "../kernel/home.js";
+import { alwaysWhat } from "../kernel/policy.js";
 import type { UiEvent } from "./backend.js";
 
 type Item =
@@ -11,6 +12,7 @@ type Item =
 interface Pending {
   action: string;
   detail: string;
+  canAlways: boolean;
   resolve: (ok: boolean | "always") => void;
 }
 
@@ -55,7 +57,7 @@ function Chat({ app }: { app: Backend }) {
       push({ kind: "tool", name: e.name, args: "", ok: e.ok, summary: e.summary });
     } else if (e.type === "log") push({ kind: e.level === "error" ? "error" : "info", text: e.message });
   };
-  const ask = (action: string, detail: string) => new Promise<boolean | "always">((resolve) => setPending({ action, detail, resolve }));
+  const ask = (action: string, detail: string, canAlways: boolean) => new Promise<boolean | "always">((resolve) => setPending({ action, detail, canAlways, resolve }));
 
   const submit = async (text: string) => {
     if (text.startsWith("/")) return command(text);
@@ -116,8 +118,7 @@ function Chat({ app }: { app: Backend }) {
     }
     if (pending) {
       const answer = ch.toLowerCase();
-      const canAlways = pending.action.startsWith("command.");
-      if (answer === "y" || answer === "n" || key.escape || (answer === "a" && canAlways)) {
+      if (answer === "y" || answer === "n" || key.escape || (answer === "a" && pending.canAlways)) {
         pending.resolve(answer === "y" ? true : answer === "a" ? "always" : false);
         push({ kind: "info", text: `${answer === "y" ? "Allowed" : answer === "a" ? "Allowed from now on" : "Declined"}: ${pending.detail}` });
         setPending(null);
@@ -148,7 +149,7 @@ function Chat({ app }: { app: Backend }) {
           <Box borderStyle="round" borderColor="yellow" paddingX={1} flexDirection="column">
             <Text color="yellow" bold>Approval needed ({pending.action})</Text>
             <Text>{pending.detail}</Text>
-            <Text dimColor>y = allow · n = decline{pending.action.startsWith("command.") ? " · a = always allow this command" : ""}</Text>
+            <Text dimColor>y = allow · n = decline{pending.canAlways ? ` · a = always allow ${alwaysWhat(pending.action)}` : ""}</Text>
           </Box>
         ) : busy ? (
           <Text dimColor>working… (Esc to stop)</Text>

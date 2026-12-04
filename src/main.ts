@@ -3,8 +3,9 @@ import path from "node:path";
 import readline from "node:readline/promises";
 import { parseArgs } from "node:util";
 import { App } from "./app.js";
-import { loadConfig, loadPolicies } from "./kernel/config.js";
+import { loadConfig, loadPolicies, type Config } from "./kernel/config.js";
 import { locateHome } from "./kernel/home.js";
+import { alwaysWhat, readApproval } from "./kernel/policy.js";
 import { MemoryIndex } from "./memory/index.js";
 import { findModelFile, findServerBinary, installModel, installServer } from "./model/local.js";
 import { scaffold } from "./vault/layout.js";
@@ -40,7 +41,7 @@ const HELP = `openhermes <command> [options]
   skills                   List skills with where they came from and how often they were used
   skills import <folder>   Copy in a skill from elsewhere; it is scanned and waits for your approval
   skills trust <name>      Approve an imported skill (also: skills scan <name>, skills block <name>)
-  eval [--only <text>]     Run the tool-calling test against the configured model
+  eval [--only <a,b>]      Run the tool-calling test against the configured model
   bench                    Measure whether learned skills make repeated tasks cheaper
         --trials <n>         runs per task type and arm (default 3)
         --only <a,b>         only task types whose name contains one of these
@@ -120,16 +121,15 @@ export async function main(argv: string[]): Promise<number> {
             else if (e.type === "tool_finished") console.error(`  ${e.ok ? "✓" : "✗"} ${e.summary}`);
             else if (e.type === "log") console.error(`[${e.level}] ${e.message}`);
           },
-          async (action, detail) => {
+          async (action, detail, canAlways) => {
             if (!process.stdin.isTTY) {
               console.error(`[declined, not interactive] ${action}: ${detail}`);
               return false;
             }
             const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
-            const canAlways = action.startsWith("command.");
-            const reply = (await rl.question(`Allow ${action}: ${detail}? [y/N${canAlways ? "/a = always" : ""}] `)).trim();
+            const reply = await rl.question(`Allow ${action}: ${detail}? [y/N${canAlways ? `/a = always allow ${alwaysWhat(action)}` : ""}] `);
             rl.close();
-            return canAlways && /^a/i.test(reply) ? "always" : /^y/i.test(reply);
+            return readApproval(reply, canAlways);
           },
         );
         console.log(answer);
@@ -250,7 +250,11 @@ export async function main(argv: string[]): Promise<number> {
       if (what === "vault") {
         const src = positional ?? values.source;
         if (!src) throw new Error("Give the folder to copy: openhermes import vault <folder>");
-        const r = importVault(home, src);
+        const r = importVault(home, src, { dryRun });
+        if (dryRun) {
+          console.log(`Dry run: nothing was written. ${r.files} files would be copied to ${home.display(r.dest)}.`);
+          return 0;
+        }
         await commit(`Import notes from ${src}`);
         console.log(`Copied ${r.files} files to ${home.display(r.dest)}. The original was not changed.`);
         return 0;
@@ -267,7 +271,7 @@ export async function main(argv: string[]): Promise<number> {
         }
         return 0;
       }
-      throw new Error("Use: openhermes import openclaw | hermes [--source <folder>] [--dry-run] [--agent <name>]   or   openhermes import vault <folder>");
+      throw new Error("Use: openhermes import openclaw | hermes [--source <folder>] [--dry-run] [--agent <name>]   or   openhermes import vault <folder> [--dry-run]");
     }
 
     case "inbox": {
@@ -303,7 +307,7 @@ export async function main(argv: string[]): Promise<number> {
       let file = rest[0];
       if (!file) {
         const dir = path.join(home.vault, "Sessions");
-        const notes = fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.endsWith(".md") && !/(heartbeat|job)_/.test(f)).sort() : [];
+        const notes = fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.endsWith(".md") && !/(heartbeat|job)_/.test(f) && fs.statSync(path.join(dir, f)).size > 0).sort() : [];
         if (!notes.length) throw new Error("There are no saved conversations yet.");
         file = `Sessions/${notes.at(-1)}`;
       }
@@ -373,16 +377,20 @@ export async function main(argv: string[]): Promise<number> {
         }
         throw new Error("Use: openhermes skills [list] | import <folder> | scan <name> | trust <name> [--force] | block <name>");
       }
-      const { effectiveTrust } = await import("./learning/scanner.js");
+      const { effectiveTrust, readSkillNote, skillProblem } = await import("./learning/scanner.js");
       const { readUsage } = await import("./learning/curator.js");
       const { bodyHash } = await import("./learning/proposals.js");
-      const { parseNote } = await import("./vault/frontmatter.js");
       const dir = path.join(home.vault, "Skills");
       const usage = readUsage(home);
       const names = fs.existsSync(dir) ? fs.readdirSync(dir).filter((n) => !n.startsWith("_") && !n.startsWith(".") && fs.existsSync(path.join(dir, n, "SKILL.md"))) : [];
       if (!names.length) console.log("No skills yet.");
       for (const n of names.sort()) {
-        const { data, body } = parseNote<Record<string, any>>(fs.readFileSync(path.join(dir, n, "SKILL.md"), "utf8"));
+        const note = readSkillNote(path.join(dir, n, "SKILL.md"));
+        if (!note.ok) {
+          console.log(`${n}\n  problem: ${skillProblem(note)}; fix Skills/${n}/SKILL.md\n  trust: ${note.blocked ? "blocked" : "review"}\n`);
+          continue;
+        }
+        const { data, body } = note;
         const prov = data.provenance ?? {};
         const edited = prov.hash && prov.hash !== bodyHash(body) ? ", edited by hand since" : "";
         const trust = effectiveTrust(path.join(dir, n, "SKILL.md"));
@@ -392,7 +400,7 @@ export async function main(argv: string[]): Promise<number> {
             : prov.source === "import"
               ? `imported from ${prov.imported_from}${data.trust === "trusted" && trust === "review" ? " (changed since you approved it)" : ""}`
               : "written by you";
-        console.log(`${n}\n  ${data.description ?? ""}\n  ${source}; trust: ${trust}; used ${usage[n]?.uses ?? 0} time(s)\n`);
+        console.log(`${n}\n  ${typeof data.description === "string" ? data.description : ""}\n  ${source}; trust: ${trust}; used ${usage[n]?.uses ?? 0} time(s)\n`);
       }
       const archived = fs.existsSync(path.join(dir, "_archive")) ? fs.readdirSync(path.join(dir, "_archive")) : [];
       if (archived.length) console.log(`Archived (in Skills/_archive): ${archived.join(", ")}`);
@@ -595,51 +603,68 @@ export async function main(argv: string[]): Promise<number> {
       console.log(`Home folder: ${home.root}`);
       line(home.exists(), "vault exists");
       if (!home.exists()) return 1;
+      let config: Config | undefined;
       try {
-        loadConfig(home);
+        config = loadConfig(home);
         line(true, "System/config.md is valid");
       } catch (err) {
         line(false, `System/config.md: ${(err as Error).message}`);
       }
+      let policiesOk = false;
       try {
         loadPolicies(home);
+        policiesOk = true;
         line(true, "System/policies.md is valid");
       } catch (err) {
         line(false, `System/policies.md: ${(err as Error).message}`);
       }
-      const config = loadConfig(home);
-      if (config.provider.base_url) {
-        let ok = false;
-        try {
-          ok = (await fetch(config.provider.base_url.replace(/\/+$/, "") + "/models", { signal: AbortSignal.timeout(5000) })).ok;
-        } catch {}
-        line(ok, `model endpoint reachable: ${config.provider.base_url}`);
-      } else {
-        line(!!findServerBinary(home), "local model server installed in runtime/llama");
-        line(!!findModelFile(home, config), "model file present in models/");
-      }
-      {
-        const app = await App.start(home, { watch: false });
-        {
-          const b = app.describeContext();
-          const share = Math.round((b.conversationTokens / b.windowTokens) * 100);
-          const text = `context: of ${b.windowTokens} tokens, about ${b.fixedTokens} go to instructions, memory and tools, ${b.reserveTokens} are kept for the answer, and ${b.conversationTokens} (${share}%) are left for the conversation`;
-          // under a quarter of the window for the conversation leaves little room for tool results
-          if (share < 25) console.log(`warn  ${text}. Use a model with a larger window, shorten MEMORY.md and USER.md, or limit the agent's tools in agent.md.`);
-          else line(true, text);
+      // Without a valid config the model, the backend and the plugins cannot be checked, and the agent
+      // does not start without valid policies either. The checks after them need neither and are most
+      // useful exactly when something is broken.
+      if (!config) console.log("skip  model, context, commands and plugins: fix System/config.md first");
+      else {
+        if (config.provider.base_url) {
+          let ok = false;
+          try {
+            ok = (await fetch(config.provider.base_url.replace(/\/+$/, "") + "/models", { signal: AbortSignal.timeout(5000) })).ok;
+          } catch {}
+          line(ok, `model endpoint reachable: ${config.provider.base_url}`);
+        } else {
+          line(!!findServerBinary(home), "local model server installed in runtime/llama");
+          line(!!findModelFile(home, config), "model file present in models/");
         }
-        const problem = await app.backend.check();
-        const auto = config.backend.type === "auto";
-        if (problem) line(false, `commands (${app.backend.name}): ${problem}`);
-        else if (app.backend.name === "local" && auto) {
-          console.log("warn  commands are NOT sandboxed: Docker was not found, so they run directly on this computer. Install and start Docker Desktop to confine them, or set backend.type: local to accept this.");
-        } else if (app.backend.name === "local") line(true, "commands run on this computer, without a sandbox (backend.type: local)");
-        else line(true, `commands run in the ${app.backend.name} ${app.backend.sandboxed ? "sandbox" : "backend"}${auto ? " (found automatically)" : ""}`);
-        for (const name of [...config.plugins, ...config.external_plugins.map((p) => p.name)]) {
-          const failure = app.startupLogs.find((e) => e.level === "error" && e.message.startsWith(`plugin '${name}'`));
-          line(!failure, failure ? failure.message : `plugin '${name}' loaded`);
+        if (!policiesOk) console.log("skip  context, commands and plugins: fix System/policies.md first");
+        else {
+          try {
+            const app = await App.start(home, { watch: false });
+            try {
+              {
+                const b = app.describeContext();
+                const share = Math.round((b.conversationTokens / b.windowTokens) * 100);
+                const text = `context: of ${b.windowTokens} tokens, about ${b.fixedTokens} go to instructions, memory and tools, ${b.reserveTokens} are kept for the answer, and ${b.conversationTokens} (${share}%) are left for the conversation`;
+                // under a quarter of the window for the conversation leaves little room for tool results
+                if (share < 25) console.log(`warn  ${text}. Use a model with a larger window, shorten MEMORY.md and USER.md, or limit the agent's tools in agent.md.`);
+                else line(true, text);
+              }
+              const problem = await app.backend.check();
+              const auto = config.backend.type === "auto";
+              if (problem) line(false, `commands (${app.backend.name}): ${problem}`);
+              else if (app.backend.name === "local" && auto) {
+                console.log("warn  commands are NOT sandboxed: Docker was not found, so they run directly on this computer. Install and start Docker Desktop to confine them, or set backend.type: local to accept this.");
+              } else if (app.backend.name === "local") line(true, "commands run on this computer, without a sandbox (backend.type: local)");
+              else line(true, `commands run in the ${app.backend.name} ${app.backend.sandboxed ? "sandbox" : "backend"}${auto ? " (found automatically)" : ""}`);
+              for (const name of [...config.plugins, ...config.external_plugins.map((p) => p.name)]) {
+                const failure = app.startupLogs.find((e) => e.level === "error" && e.message.startsWith(`plugin '${name}'`));
+                line(!failure, failure ? failure.message : `plugin '${name}' loaded`);
+              }
+            } finally {
+              await app.stop();
+            }
+          } catch (err) {
+            // whatever else is wrong with the agent is reported like any other failed check
+            line(false, `agent: ${(err as Error).message}`);
+          }
         }
-        await app.stop();
       }
       {
         const { secretsStatus } = await import("./kernel/secrets.js");

@@ -4,7 +4,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { App } from "../src/app.js";
 import { Calibration, contextBudget, conversationSize, fitConversation, isContextOverflow, toolsWireChars } from "../src/agent/budget.js";
-import { historyToKeep, recentHistory } from "../src/agent/session.js";
+import { historyToKeep, recentHistory, Session } from "../src/agent/session.js";
 import { toolSpecs } from "../src/agent/loop.js";
 import { main } from "../src/main.js";
 import type { ChatMessage, ChatResult, Provider, ToolSpec } from "../src/provider/openai.js";
@@ -101,14 +101,54 @@ test("a newest turn that is over the kept slice is still the part a summary must
   assert.deepEqual(historyToKeep(history, 100_000), history, "a conversation that fits is left untouched");
 });
 
+test("local conversations of two agents started in the same second keep apart", () => {
+  const { home, cleanup } = tempHome();
+  try {
+    const mainChat = new Session(home, "main:local", "main");
+    // the note is claimed on disk at once, so another process starting a conversation now sees it taken
+    assert.equal(fs.statSync(mainChat.file).size, 0);
+    const workChat = new Session(home, "work:local", "work");
+    assert.notEqual(mainChat.id, workChat.id);
+    assert.notEqual(mainChat.file, workChat.file);
+    assert.match(mainChat.id, /^\d{4}-\d\d-\d\d-\d\d-\d\d-\d\d$/, "a single conversation keeps its plain time stamp");
+    mainChat.append([user("for main")], true);
+    workChat.append([user("for work")], false);
+    assert.match(fs.readFileSync(mainChat.file, "utf8"), /^---\nagent: main[\s\S]*# Session [\s\S]*for main/, "the claimed note gets its heading with the first message");
+    assert.ok(!fs.readFileSync(mainChat.file, "utf8").includes("for work"));
+    assert.match(fs.readFileSync(workChat.file, "utf8"), /agent: work[\s\S]*for work/);
+    assert.equal(path.basename(workChat.file), `${workChat.id}.md`);
+
+    // a conversation that never got a message leaves no empty note
+    const unused = new Session(home, "other:local", "other");
+    const claimed = unused.file;
+    unused.reset();
+    assert.ok(!fs.existsSync(claimed) || claimed === unused.file);
+    unused.release();
+    assert.ok(!fs.existsSync(unused.file));
+
+    // a resumed conversation takes its id from its note's name
+    const resumed = new Session(home, "main:local", "main", { resume: true });
+    assert.equal(resumed.file, mainChat.file);
+    assert.equal(resumed.id, mainChat.id);
+  } finally {
+    cleanup();
+  }
+});
+
 test("overflow errors from different model servers are recognised", () => {
   for (const m of [
     "Model endpoint returned 400: the request exceeds the available context size, try increasing it",
     "Model endpoint returned 400: This model's maximum context length is 8192 tokens",
     "error: context_length_exceeded",
     "prompt is too long: 9000 tokens > n_ctx",
+    "Model endpoint returned 400: Input is too long for requested model.",
+    "Model endpoint returned 400: too many tokens in the prompt",
+    "Model endpoint returned 400: This request exceeds the model's maximum context of 4096 tokens",
+    "Model endpoint returned 422: Input validation error: `inputs` tokens + `max_new_tokens` must be <= 4096. Given: 4000 `inputs` tokens and 512 `max_new_tokens`",
+    "Model endpoint returned 400: the prompt does not fit the context window",
+    "Model endpoint returned 400: requested context length 9000 is larger than 8192",
   ]) assert.ok(isContextOverflow(new Error(m)), m);
-  for (const m of ["Model endpoint returned 401: bad key", "fetch failed", "Model endpoint returned 500: out of memory"]) assert.ok(!isContextOverflow(new Error(m)), m);
+  for (const m of ["Model endpoint returned 401: bad key", "fetch failed", "Model endpoint returned 500: out of memory", "Model endpoint returned 400: invalid message role", "Model endpoint returned 400: unknown field stream_options"]) assert.ok(!isContextOverflow(new Error(m)), m);
 });
 
 test("calibration moves towards what the endpoint measures, ignores tiny samples, and survives a restart", () => {
@@ -311,6 +351,47 @@ test("one oversized turn is summarised beside the messages, not deleted", async 
     }
   } finally {
     cleanup();
+  }
+});
+
+test("a summary still being written when a new conversation starts is dropped, not put in the new one", async () => {
+  // the second time the new conversation belongs to another agent, which replaces the session
+  for (const agent of [undefined, "work"]) {
+    const { home, cleanup } = smallWindowHome({ learning: { enabled: false } });
+    try {
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => (release = resolve));
+      let asked!: () => void;
+      const summarising = new Promise<void>((resolve) => (asked = resolve));
+      const provider = recorder(async (s) => {
+        if (!s.system.startsWith("You are keeping notes")) return text("Answer.");
+        asked();
+        await held;
+        return text("The old conversation was about pier 4.");
+      });
+      const app = await App.start(home, { provider, watch: false });
+      const logs: string[] = [];
+      app.bus.on("log", (e) => void logs.push(e.message));
+      try {
+        const budget = app.describeContext();
+        await app.send("Pier 4 notes. ".repeat(Math.ceil(budget.conversationChars / 13)));
+        await summarising;
+        app.newSession(undefined, agent);
+        release();
+        await app.idle();
+        assert.equal(app.session.summary, "");
+        assert.equal(app.session.history.length, 0);
+        assert.ok(logs.some((m) => /Left out a summary/.test(m)));
+
+        await app.send("Fresh start");
+        assert.ok(!provider.seen.at(-1)!.system.includes("Earlier in this conversation"));
+        assert.equal(app.session.history[0]!.content, "Fresh start");
+      } finally {
+        await app.stop();
+      }
+    } finally {
+      cleanup();
+    }
   }
 });
 

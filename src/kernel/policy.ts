@@ -1,8 +1,29 @@
 import type { Policies, PolicyAction, PolicyValue } from "./config.js";
 
-/** true: allow once. "always": allow, and for commands add it to the allowlist. false: decline. */
+/** true: allow once. "always": allow, and for commands and tools add it to the allowlist. false: decline. */
 export type Approval = boolean | "always";
-export type Approver = (action: PolicyAction, detail: string) => Promise<Approval>;
+
+/**
+ * `canAlways` is true only when an "always" answer would be remembered, so clients offer it only then.
+ * The policy engine decides, because only it knows: a command that names the agent's own settings is
+ * asked about every time, and a chained command cannot go on the allowlist.
+ */
+export type Approver = (action: PolicyAction, detail: string, canAlways: boolean) => Promise<Approval>;
+
+/** What answering "always" allows from now on, in words for the question: "this command" or "this tool". */
+export function alwaysWhat(action: string): string {
+  return action.startsWith("mcp.") ? "this tool" : "this command";
+}
+
+/**
+ * Reads a typed answer to a [y/N/a] question. Only "a" or "always" on its own means always, because it
+ * changes the allowlist for good: a reply such as "allow" must not do that by accident.
+ */
+export function readApproval(reply: string, canAlways: boolean): Approval {
+  const r = reply.trim().toLowerCase();
+  if (canAlways && (r === "a" || r === "always")) return "always";
+  return /^y/.test(r);
+}
 
 export class PolicyDenied extends Error {
   constructor(action: string, reason: string) {
@@ -40,7 +61,7 @@ export class PolicyEngine {
    */
   async ask(action: PolicyAction, detail: string): Promise<void> {
     if (this.valueOf(action) === "deny") throw new PolicyDenied(action, "policy is set to deny");
-    if (!(await this.approver(action, detail))) throw new PolicyDenied(action, "the user declined");
+    if (!(await this.approver(action, detail, false))) throw new PolicyDenied(action, "the user declined");
   }
 
   mcpAllowed(tool: string): boolean {
@@ -52,10 +73,11 @@ export class PolicyEngine {
     const value = this.valueOf(action);
     if (value === "auto") return;
     if (value === "deny") throw new PolicyDenied(action, "policy is set to deny");
-    const answer = await this.approver(action, detail);
+    // judged on the key as it would be stored, without surrounding whitespace
+    const key = alwaysKey?.trim() ?? "";
+    const canAlways = key !== "" && (action === "mcp.call" || !/[;&|<>`\n]|\$\(/.test(key));
+    const answer = await this.approver(action, detail, canAlways);
     if (!answer) throw new PolicyDenied(action, "the user declined");
-    if (answer !== "always" || !alwaysKey) return;
-    if (action === "mcp.call") this.onAlways(action, alwaysKey);
-    else if (!/[;&|<>`\n]|\$\(/.test(alwaysKey)) this.onAlways(action, alwaysKey.trim());
+    if (answer === "always" && canAlways) this.onAlways(action, key);
   }
 }

@@ -14,7 +14,7 @@ If the tool you want already exists as a Model Context Protocol server, you do n
 
 ## Hooks
 
-A hook is a program that receives one JSON object on standard input and may print one JSON object.
+A hook is a program that receives one JSON object on standard input and may print one JSON object on standard output. Anything it writes to standard error goes to the OpenHermes log, line by line (the last 20 lines and at most 2,000 characters per run), and is not part of its answer.
 
 ```yaml
 hooks:
@@ -36,8 +36,9 @@ The program starts in the `runtime` folder. `OPENHERMES_HOME` holds the home fol
 Every input also has an `event` field. A `deny` may carry a `reason`, which the model is told.
 
 - Printing nothing means "carry on".
-- For the two before-events, a hook that exits with a non-zero code, runs past its time limit, or prints something that is not JSON **blocks** the action. A broken guard never lets things through.
+- For the two before-events, a hook that exits with a non-zero code, runs past its time limit, or prints something on standard output that is not JSON **blocks** the action. A broken guard never lets things through.
 - For the two after-events a failure is logged and ignored.
+- Hooks used to have standard output and standard error read together. So that an older guard keeps blocking, a before-hook that prints nothing on standard output but a JSON answer with a `decision` on standard error is still obeyed, with a warning in the log. Hooks should answer on standard output.
 - Replacement arguments are checked against the tool's schema before use.
 
 Example: [`examples/hooks/audit.py`](../examples/hooks/audit.py).

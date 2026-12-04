@@ -35,8 +35,9 @@ export class Session {
     if (opts.resume && fs.existsSync(this.stateFile)) {
       try {
         const state = JSON.parse(fs.readFileSync(this.stateFile, "utf8")) as { id: string; file: string; history: ChatMessage[]; reflected?: number; lastActive?: number; summary?: string };
-        this.id = state.id;
         this.file = home.resolveInside(state.file, home.vault);
+        // the note's name is the id, also for notes that had to take a suffix
+        this.id = path.basename(this.file, ".md");
         this.history = state.history;
         this.reflected = Math.min(state.reflected ?? 0, state.history.length);
         this.lastActive = state.lastActive ?? Date.now();
@@ -54,10 +55,27 @@ export class Session {
   reset(): void {
     const stamp = new Date().toISOString().replace(/[:T]/g, "-").slice(0, 19);
     const local = this.key.endsWith(":local");
-    this.id = local ? stamp : `${stamp}-${safe(this.key)}`;
-    let file = path.join(this.home.vault, "Sessions", `${this.id}.md`);
-    for (let i = 2; fs.existsSync(file); i++) file = path.join(this.home.vault, "Sessions", `${this.id}-${i}.md`);
-    this.file = file;
+    const base = local ? stamp : `${stamp}-${safe(this.key)}`;
+    const note = (id: string) => path.join(this.home.vault, "Sessions", `${id}.md`);
+    // A conversation that never got a message leaves no empty note behind.
+    if (this.file) this.release();
+    // The note is claimed now, by creating it empty, though it is written only with the first
+    // message: two conversations started in the same second (by two agents, or two processes)
+    // would otherwise both find the name free. The id follows the note's name, so they never
+    // share one either, and their events are told apart.
+    fs.mkdirSync(path.join(this.home.vault, "Sessions"), { recursive: true });
+    let id = base;
+    for (let i = 2; ; i++) {
+      try {
+        fs.closeSync(fs.openSync(note(id), "wx"));
+        break;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+        id = `${base}-${i}`;
+      }
+    }
+    this.id = id;
+    this.file = note(id);
     this.history = [];
     this.reflected = 0;
     this.summary = "";
@@ -66,6 +84,15 @@ export class Session {
     // (a review or summary queued before the reset) cannot write it back over a newer one under this key.
     this.persisted = false;
     fs.rmSync(this.stateFile, { force: true });
+  }
+
+  /** Removes this conversation's note if it is still the empty one claimed for it. */
+  release(): void {
+    try {
+      if (fs.statSync(this.file).size === 0) fs.rmSync(this.file);
+    } catch {
+      // already gone
+    }
   }
 
   /** Replaces the first `count` messages by a summary. The transcript note keeps everything. */
@@ -91,7 +118,8 @@ export class Session {
 
   append(messages: ChatMessage[], persist: boolean): void {
     this.history.push(...messages);
-    if (!fs.existsSync(this.file)) {
+    // the note is claimed empty when the conversation starts, and gets its heading with the first message
+    if (!fs.existsSync(this.file) || fs.statSync(this.file).size === 0) {
       fs.mkdirSync(path.dirname(this.file), { recursive: true });
       fs.writeFileSync(this.file, formatNote({ agent: this.agentName, conversation: this.key, started: new Date().toISOString() }, `# Session ${this.id}\n`));
     }

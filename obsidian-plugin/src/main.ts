@@ -208,7 +208,8 @@ class ChatView extends ItemView {
       await this.client.approve(String(e.id), value).catch((err) => new Notice((err as Error).message));
     };
     buttons.createEl("button", { text: "Allow", cls: "mod-cta" }).onclick = () => void answer(true, "Allowed");
-    if (/^(command\.|mcp\.)/.test(String(e.action))) buttons.createEl("button", { text: "Always allow" }).onclick = () => void answer("always", "Allowed from now on");
+    // the gateway says whether "always" would be remembered; an older one does not, so go by the action
+    if (e.always ?? /^(command\.|mcp\.)/.test(String(e.action))) buttons.createEl("button", { text: "Always allow" }).onclick = () => void answer("always", "Allowed from now on");
     buttons.createEl("button", { text: "Decline" }).onclick = () => void answer(false, "Declined");
     this.log.scrollTop = this.log.scrollHeight;
   }

@@ -58,6 +58,8 @@ export type AutostartState = {
   forThisHome: boolean;
   /** Set when switching off removed an entry whose home folder no longer holds an installation. */
   removedStale?: string;
+  /** Set when the entry reads as two different home folders and neither is clearly the right one. */
+  unsure?: boolean;
 };
 
 function autostartCommand(home: Home, o: AutostartOptions, quote = (arg: string) => `"${arg}"`): string {
@@ -123,6 +125,7 @@ export function autostartStatus(home: Home, o: AutostartOptions = {}): Autostart
   const isFor = (command: string) => !!homeOf(command) && samePath(homeOf(command), home.root);
   const name = o.name ?? "OpenHermes";
   let command = "";
+  let unsure = false;
   let where: string;
   if (process.platform === "win32") {
     where = `${RUN_KEY}\\${name}`;
@@ -132,13 +135,22 @@ export function autostartStatus(home: Home, o: AutostartOptions = {}): Autostart
     where = desktopFile(name);
     try {
       const exec = /^Exec=(.*)$/m.exec(fs.readFileSync(where, "utf8"))?.[1] ?? "";
-      command = fromExec(exec);
-      // an entry written by an older version that only reads right the old way, such as one with %% in its path
+      // An entry written by an older version may only read right the old way, such as one with %% in its
+      // path. When neither reading is this home, the one whose folder exists wins; if that does not
+      // settle it, the entry is marked unsure so that nothing removes it as stale on a wrong reading.
+      const fresh = fromExec(exec);
       const old = fromOldExec(exec);
-      if (!isFor(command) && isFor(old)) command = old;
+      command = fresh;
+      if (isFor(fresh)) command = fresh;
+      else if (isFor(old)) command = old;
+      else if (homeOf(fresh) !== homeOf(old)) {
+        const [freshThere, oldThere] = [fs.existsSync(homeOf(fresh)), fs.existsSync(homeOf(old))];
+        if (oldThere && !freshThere) command = old;
+        else unsure = freshThere === oldThere;
+      }
     } catch {}
   }
-  return { enabled: !!command, command, where, home: homeOf(command), forThisHome: isFor(command) };
+  return { enabled: !!command, command, where, home: homeOf(command), forThisHome: isFor(command), ...(unsure ? { unsure } : {}) };
 }
 
 export function setAutostart(home: Home, on: boolean, o: AutostartOptions = {}): AutostartState {
@@ -154,7 +166,7 @@ export function setAutostart(home: Home, on: boolean, o: AutostartOptions = {}):
     const current = autostartStatus(home, o);
     if (current.enabled && !current.forThisHome) {
       const gone = !!current.home && !["vault", "data"].some((d) => fs.existsSync(path.join(current.home, d)));
-      if (!gone) return current;
+      if (!gone || current.unsure) return current;
       removedStale = current.home;
     }
   }

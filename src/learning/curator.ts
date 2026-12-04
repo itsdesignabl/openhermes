@@ -4,8 +4,8 @@ import type { Config } from "../kernel/config.js";
 import type { Home } from "../kernel/home.js";
 import type { Provider } from "../provider/openai.js";
 import { writeAtomic } from "../tools/builtin.js";
-import { parseNote } from "../vault/frontmatter.js";
 import { looksLikeSecret, memoryLimit } from "./proposals.js";
+import { readSkillNote, skillProblem } from "./scanner.js";
 
 export interface CuratorReport {
   actions: string[];
@@ -61,27 +61,93 @@ const CONSOLIDATE = `You tidy a personal assistant's memory file. Rewrite the li
 - one short sentence per entry, each starting with "- "
 Reply with the list only.`;
 
+/** A memory file above this share of its limit is nearly full: the cleanup merges it, and a merge stops once it is below. */
+const NEARLY_FULL = 0.8;
+/** At most this many requests to the model for one merge. */
+const MAX_MERGE_CALLS = 8;
+
 /**
  * Asks the model to merge a memory file that is close to its size limit.
- * The result is used only if it is a clean, shorter list; otherwise the file is left alone.
+ * Each run of list items is merged on its own and put back where it was, so headings, paragraphs and blank lines
+ * the user wrote stay in place and entries stay under their heading. A run is replaced only by a clean, shorter
+ * list; the file is changed only if the result is shorter and fits.
+ * Merging stops once the file, with `room` more characters, is no longer nearly full.
  */
-export async function consolidateMemory(provider: Provider, file: string, limit: number): Promise<string | null> {
+export async function consolidateMemory(provider: Provider, file: string, limit: number, room = 0): Promise<string | null> {
   const original = fs.readFileSync(file, "utf8");
-  const firstItem = original.search(/^[ \t]*[-*+]\s+/m);
-  if (firstItem < 0) return null;
-  const head = original.slice(0, firstItem);
-  const list = original.slice(firstItem);
-  const result = await provider.chat([{ role: "system", content: CONSOLIDATE }, { role: "user", content: list }], []);
-  const items = result.content
-    .split("\n")
-    .map((l) => /^\s*[-*+]\s+(.+)$/.exec(l)?.[1]?.trim())
-    .filter((l): l is string => !!l && !looksLikeSecret(l));
-  if (items.length === 0) return null;
-  const next = head + items.map((i) => `- ${i}`).join("\n") + "\n";
-  // must be a real reduction, must fit, and must not have thrown most of the content away
-  if (next.length >= original.length || next.length > limit || next.length < list.length * 0.25) return null;
+  const eol = original.includes("\r\n") ? "\r\n" : "\n";
+  const lines = original.split(/\r?\n/);
+  const indent = (l: string) => /^[ \t]*/.exec(l)![0].replace(/\t/g, "    ").length;
+  const isItem = (l: string) => /^[ \t]*[-*+]\s+/.test(l);
+  const fence = (l: string) => /^[ \t]*(```|~~~)/.test(l);
+
+  // The file as pieces: lines kept as they are, and runs of list items that may be merged.
+  const pieces: { text: string; run?: boolean }[] = [];
+  let inFence = false;
+  for (let i = 0; i < lines.length; ) {
+    const line = lines[i]!;
+    if (fence(line)) inFence = !inFence;
+    if (inFence || fence(line) || !isItem(line)) {
+      // list lines inside a code block are left alone
+      pieces.push({ text: line });
+      i++;
+      continue;
+    }
+    // The run goes on through items at its own indent, the deeper lines under them, and blank lines between items.
+    const own = indent(line);
+    let nested = false;
+    let j = i + 1;
+    for (;;) {
+      let k = j;
+      while (k < lines.length && !lines[k]!.trim()) k++;
+      const next = lines[k];
+      if (next === undefined || fence(next)) break;
+      const deeper = indent(next) > own && (k === j || isItem(next));
+      if (!deeper && !(isItem(next) && indent(next) === own)) break;
+      nested ||= deeper;
+      j = k + 1;
+    }
+    const run = lines.slice(i, j);
+    // A run with sub-items or continued items would come back flattened, so it is left as it is;
+    // so is a single entry, which has nothing to merge with.
+    pieces.push({ text: run.join(eol), run: !nested && run.filter(isItem).length >= 2 });
+    i = j;
+  }
+
+  const size = () => pieces.map((p) => p.text).join(eol).length;
+  let merged = 0;
+  let calls = 0;
+  let failure: Error | undefined;
+  for (const piece of pieces) {
+    // stop once the file is no longer nearly full, and never ask the model too often
+    if (size() + room <= limit * NEARLY_FULL || calls >= MAX_MERGE_CALLS) break;
+    if (!piece.run) continue;
+    calls++;
+    let reply: string;
+    try {
+      reply = (await provider.chat([{ role: "system", content: CONSOLIDATE }, { role: "user", content: piece.text.replace(/\r\n/g, "\n") }], [])).content;
+    } catch (err) {
+      // the merges made so far are kept
+      failure = err as Error;
+      break;
+    }
+    const items = reply
+      .split("\n")
+      .map((l) => /^\s*[-*+]\s+(.+)$/.exec(l)?.[1]?.trim())
+      .filter((l): l is string => !!l && !looksLikeSecret(l));
+    const text = items.map((item) => `- ${item}`).join(eol);
+    // must be a real reduction and must not have thrown most of the run away; otherwise the run is kept as it was
+    if (items.length === 0 || text.length >= piece.text.length || text.length < piece.text.length * 0.25) continue;
+    piece.text = text;
+    merged++;
+  }
+  const next = pieces.map((p) => p.text).join(eol);
+  if (!merged || next.length >= original.length || next.length > limit) {
+    if (failure) throw failure;
+    return null;
+  }
   writeAtomic(file, next);
-  return `merged ${path.basename(file)} from ${original.length} to ${next.length} characters`;
+  return `merged ${path.basename(file)} from ${original.length} to ${next.length} characters` + (failure ? ` (part of it could not be merged: ${failure.message})` : "");
 }
 
 /** Housekeeping for memory and skills. Deterministic steps always run; the model is used only to merge a nearly full memory file. */
@@ -98,7 +164,7 @@ export async function curate(home: Home, config: Config, getProvider: () => Prom
       report.changed.push(file);
     }
     const limit = memoryLimit(config, target);
-    if (fs.statSync(file).size > limit * 0.8) {
+    if (fs.statSync(file).size > limit * NEARLY_FULL) {
       try {
         const action = await consolidateMemory(await getProvider(), file, limit);
         if (action) {
@@ -119,7 +185,13 @@ export async function curate(home: Home, config: Config, getProvider: () => Prom
       if (!entry.isDirectory() || entry.name.startsWith("_") || entry.name.startsWith(".")) continue;
       const file = path.join(skillsDir, entry.name, "SKILL.md");
       if (!fs.existsSync(file)) continue;
-      const { data } = parseNote<Record<string, any>>(fs.readFileSync(file, "utf8"));
+      const note = readSkillNote(file);
+      // one damaged skill must not stop the cleanup of the others; it is left alone and reported
+      if (!note.ok) {
+        report.actions.push(`left Skills/${entry.name} alone: ${skillProblem(note)}`);
+        continue;
+      }
+      const { data } = note;
       // only skills the agent wrote itself are ever archived; yours are left alone
       if (data.provenance?.source !== "self") continue;
       const lastTouched = Math.max(

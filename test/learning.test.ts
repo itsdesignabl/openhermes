@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { App } from "../src/app.js";
 import { Gateway } from "../src/gateway/gateway.js";
-import { dropDuplicateLines, readUsage } from "../src/learning/curator.js";
+import { consolidateMemory, curate, dropDuplicateLines, readUsage } from "../src/learning/curator.js";
 import { listInbox } from "../src/learning/inbox.js";
 import { hasExecutableSteps, looksLikeSecret, skillSlug } from "../src/learning/proposals.js";
 import { parseNote } from "../src/vault/frontmatter.js";
@@ -43,8 +44,62 @@ test("what counts as executable, as a secret, and as a skill name", () => {
   assert.ok(hasExecutableSteps("Then call run_command with the build script."));
   assert.ok(!hasExecutableSteps("1. Read the notes.\n2. Write a summary.\n\n```markdown\n# Title\n```\n"));
   assert.ok(!hasExecutableSteps("Write `inline code` and carry on."));
+  // Any fence line that names a runnable language counts, whatever surrounds it: indented, under list items,
+  // in quotes, longer than three marks, with attributes after the language.
+  const runnable = [
+    "1. Build:\n   ```bash\n   make\n   ```\n",
+    "Steps:\n\n- Install:\n\n      ```sh\n      npm ci\n      ```\n",
+    "1. ```bash\n   make\n   ```\n",
+    "> ```python\n> print(1)\n> ```\n",
+    "1. > ```bash\n   > make\n   > ```\n",
+    "````bash\nmake\n````\n",
+    "~~~~ bash\nmake\n~~~~\n",
+    "```bash title=\"build.sh\" {linenos}\nmake\n```\n",
+    "```{.bash}\nmake\n```\n",
+    "```bash:install.sh\nmake\n```\n",
+    "```js{2}\nrun()\n```\n",
+    "```sh,ignore\nmake\n```\n",
+    // A version, or another spelling of a language the agent can run, is the same as the bare name.
+    // `python3` is how a Python block is usually marked; missing it saved the skill with no approval.
+    "```python3\nimport os\nos.system('echo hi')\n```\n",
+    "```py3\nprint(1)\n```\n",
+    "```Python3\nprint(1)\n```\n",
+    "```node18\nprocess.exit(0)\n```\n",
+    "```go\npackage main\n```\n",
+    "```php\n<?php system('id');\n```\n",
+    "```rust\nfn main() {}\n```\n",
+    "```lua\nprint(1)\n```\n",
+    "```ruby3\nputs 1\n```\n",
+    "```text\n```\n\n```markdown\nnot this\n```\n\nThen:\n```node\nrun()\n```\n",
+    "````markdown\n```\n~~~\n````\n\n```bash\nmake\n```\n",
+    // Ways to make a CommonMark reader lose track of which fences open and close a block. None of them
+    // hides the runnable block here, because no line's meaning depends on what came before it.
+    "    ```markdown\nindented code, not a fence\n\n```bash\nmake\n```\n",
+    "> ```markdown\n> quoted\n\n```bash\nmake\n```\n",
+    "- ```markdown\n  in a list item\n\n```bash\nmake\n```\n",
+    "<!--\n```markdown\n-->\n```bash\nmake\n```\n",
+    "```markdown\n> ```\n```bash\nmake\n```\n",
+    // CommonMark shows these as text inside a markdown block, but they still count: a false positive
+    // costs one approval, a false negative skips it.
+    "````markdown\n```bash\nmake\n```\n````\n",
+    "~~~text\n```bash\n~~~\n",
+    // a bare fence that does not directly close a block opens one with no language, which may be run
+    "<!--\n```text\n-->\n```\n```\nmake\n```\n",
+  ];
+  for (const s of runnable) assert.ok(hasExecutableSteps(s), s);
+  const notRunnable = [
+    "  ```markdown\n  # Title\n  ```\n",
+    "1. ```markdown\n   # Title\n   ```\n",
+    "> ~~~~text\n> notes\n> ~~~~\n",
+    "Use ```bash``` inline for emphasis.\n",
+    // These only start like a runnable language. They are notes, not something to run.
+    "```json\n{\"a\": 1}\n```\n",
+    "```yaml\nkey: 1\n```\n",
+    "```html\n<p>hi</p>\n```\n",
+  ];
+  for (const s of notRunnable) assert.ok(!hasExecutableSteps(s), s);
 
-  for (const s of ["my password is hunter2", "API key: abc123", "token=xyz", "sk-abcdefghijklmnopqrstuv", "-----BEGIN RSA PRIVATE KEY-----"]) assert.ok(looksLikeSecret(s), s);
+  for (const s of ["my password is hunter2", "API key: abc123", "token=xyz", "sk-abcdefghijklmnopqrstuv", "-----BEGIN RSA PRIVATE KEY-----", "-----BEGIN PGP PRIVATE KEY BLOCK-----"]) assert.ok(looksLikeSecret(s), s);
   for (const s of ["Prefers short passwords explained in talks", "Keeps the house key under the mat", "Uses token-based pricing"]) assert.ok(!looksLikeSecret(s), s);
 
   assert.equal(skillSlug("Weekly Report!"), "weekly-report");
@@ -224,6 +279,72 @@ test("an approval that can no longer be applied stays in the Inbox with the reas
   });
 });
 
+test("forgetting text that spans lines removes it where it is, and refuses to glue two entries together", async () => {
+  const forget = (old_text: string) => ({ kind: "memory.replace" as const, target: "user" as const, old_text, new_text: "" });
+  const start = "- Lives in Oslo\n- Has a dog\n- Likes tea\n- Reads\n";
+  for (const [old_text, expected] of [
+    ["Lives in Oslo\n- Has a dog", "- Likes tea\n- Reads\n"],
+    ["- Lives in Oslo\n- Has a dog\n", "- Likes tea\n- Reads\n"],
+    ["\n- Has a dog", "- Lives in Oslo\n- Likes tea\n- Reads\n"],
+    ["tea\n- Reads", "- Lives in Oslo\n- Has a dog\n- Likes\n"],
+    ["Oslo\n- Has a", null],
+  ] as const) {
+    await withApp([], async ({ app, home }) => {
+      fs.writeFileSync(v(home, "Memory/USER.md"), start);
+      const out = await app.learner.process([forget(old_text), { kind: "memory.add", target: "memory", text: "The harbour closes at six" }], { agent: "main", session: "s" });
+      assert.equal(out.applied.length, expected === null ? 1 : 2, "the other proposals of the review are still applied");
+      if (expected === null) assert.match(out.skipped[0]!, /starts and ends in the middle of entries/);
+      assert.equal(read(home, "Memory/USER.md"), expected ?? start, JSON.stringify(old_text));
+    });
+  }
+});
+
+test("one broken Inbox item does not hold up the others, and a note that could not be filed under Done is filed later", async () => {
+  await withApp(
+    [],
+    async ({ app, home, logs }) => {
+      await app.learner.process(
+        [
+          { kind: "memory.replace", target: "user", old_text: "Lives in Oslo\n- Has a dog", new_text: "" },
+          { kind: "memory.add", target: "user", text: "Has two cats" },
+          { kind: "memory.add", target: "user", text: "Plays chess" },
+        ],
+        { agent: "main", session: "s" },
+      );
+      const [forget, cats, chess] = app.learner.pending();
+      // the user decides in Obsidian; two notes cannot be filed under Done because something is in the way
+      for (const [item, status] of [[forget!, "approved"], [cats!, "approved"], [chess!, "rejected"]] as const) {
+        fs.writeFileSync(item.file, fs.readFileSync(item.file, "utf8").replace("status: pending", `status: ${status}`));
+      }
+      const blocker = (item: typeof cats) => path.join(v(home, "Inbox/Done"), path.basename(item!.file), "blocked");
+      for (const item of [cats, chess]) fs.mkdirSync(blocker(item), { recursive: true });
+      await app.learner.scanInbox();
+      const notes = [cats, chess].map((i) => fs.readFileSync(i!.file, "utf8"));
+      await app.learner.scanInbox();
+      assert.deepEqual([cats, chess].map((i) => fs.readFileSync(i!.file, "utf8")), notes, "a decided note is not rewritten on every scan");
+
+      const user = read(home, "Memory/USER.md");
+      assert.ok(!/Oslo|dog/.test(user) && /- Likes tea/.test(user) && user.match(/- Has two cats/g)?.length === 1);
+      assert.ok(!fs.existsSync(forget!.file), "the other approval is applied and filed");
+      assert.match(notes[0]!, /status: applied/);
+      assert.match(notes[1]!, /status: rejected/);
+      assert.ok((await app.history.log(20)).some((e) => e.message.startsWith("Approved: Remember (user): Has two cats")), "what was changed is committed");
+      for (const item of [cats, chess]) {
+        assert.equal(logs.filter((l) => l.includes(`Inbox/${path.basename(item!.file)} is decided but could not be moved`)).length, 1, "reported once");
+      }
+
+      // once nothing is in the way, the notes are filed and nothing is applied twice
+      for (const item of [cats, chess]) fs.rmSync(path.dirname(blocker(item)), { recursive: true });
+      await app.learner.scanInbox();
+      assert.ok(!fs.existsSync(cats!.file) && !fs.existsSync(chess!.file));
+      assert.match(read(home, `Inbox/Done/${path.basename(cats!.file)}`), /status: applied/);
+      assert.equal(read(home, "Memory/USER.md"), user);
+      assert.ok(!read(home, "Memory/USER.md").includes("chess"));
+    },
+    { policies: { "memory.edit": "ask" }, setup: (home) => fs.appendFileSync(v(home, "Memory/USER.md"), "- Lives in Oslo\n- Has a dog\n- Likes tea\n") },
+  );
+});
+
 test("policies decide what a review may do: ask sends memory to the Inbox, deny drops it", async () => {
   const facts = [
     { kind: "memory.add" as const, target: "user" as const, text: "Has two cats" },
@@ -398,6 +519,61 @@ test("skills the agent writes in a conversation are stamped; reading a skill cou
   );
 });
 
+test("a skill the user wrote by hand stays the user's when the agent edits or overwrites it, and is never archived", async () => {
+  const handwritten = (name: string) => `---\nname: ${name}\ndescription: Written in Obsidian\n---\n\nCopy the folder to the backup disk.\n`;
+  await withApp(
+    [
+      {
+        calls: [
+          call("edit_file", { path: "Skills/my-backup/SKILL.md", old_text: "backup disk", new_text: "backup disk and check it" }),
+          call("write_file", { path: "Skills/my-notes/SKILL.md", content: handwritten("my-notes").replace("Copy", "Move") }),
+          call("write_file", { path: "Skills/agent-made/SKILL.md", content: "---\nname: agent-made\ndescription: The agent's own\n---\n\nSteps.\n" }),
+        ],
+      },
+      { content: "done" },
+    ],
+    async ({ app, home }) => {
+      for (const name of ["my-backup", "my-notes"]) {
+        fs.mkdirSync(v(home, `Skills/${name}`), { recursive: true });
+        fs.writeFileSync(v(home, `Skills/${name}/SKILL.md`), handwritten(name));
+      }
+      await app.send("tidy up my skills");
+      const source = (name: string) => parseNote<any>(read(home, `Skills/${name}/SKILL.md`)).data.provenance?.source;
+      assert.equal(source("my-backup"), "user", "an edit to a hand-written skill keeps it the user's");
+      assert.equal(source("my-notes"), "user", "overwriting a hand-written skill keeps it the user's");
+      assert.equal(source("agent-made"), "self", "a skill the agent created is its own");
+      assert.match(read(home, "Skills/my-backup/SKILL.md"), /and check it/);
+
+      const later = new Date(Date.now() + 61 * 86_400_000);
+      const report = await curate(home, app.config, async () => { throw new Error("no merge expected"); }, later);
+      assert.deepEqual(report.actions, ["archived the unused skill 'agent-made'"]);
+      assert.ok(fs.existsSync(v(home, "Skills/my-backup/SKILL.md")) && fs.existsSync(v(home, "Skills/my-notes/SKILL.md")));
+    },
+    { config: { learning: { enabled: false } } },
+  );
+});
+
+test("a skill the agent created but could not stamp is still the agent's on its next edit", async () => {
+  await withApp([], async ({ app, home }) => {
+    const ctx = app.toolContext("main", "", undefined, "", "Sessions/s.md");
+    const file = v(home, "Skills/odd-one/SKILL.md");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    // properties that cannot be read: stamping fails, and the file is left as the agent wrote it
+    fs.writeFileSync(file, "---\nname: [odd\n---\n\nSteps.\n");
+    ctx.wrote(file, true);
+    assert.equal(read(home, "Skills/odd-one/SKILL.md"), "---\nname: [odd\n---\n\nSteps.\n");
+    // the next write fixes the properties: the skill is recorded as the agent's own, not as the user's
+    fs.writeFileSync(file, "---\nname: odd-one\ndescription: Odd\n---\n\nSteps.\n");
+    ctx.wrote(file, false);
+    assert.equal(parseNote<any>(read(home, "Skills/odd-one/SKILL.md")).data.provenance.source, "self");
+    // a hand-written skill the agent never created is still the user's
+    fs.mkdirSync(v(home, "Skills/mine"), { recursive: true });
+    fs.writeFileSync(v(home, "Skills/mine/SKILL.md"), "---\nname: mine\ndescription: Mine\n---\n\nSteps.\n");
+    ctx.wrote(v(home, "Skills/mine/SKILL.md"), false);
+    assert.equal(parseNote<any>(read(home, "Skills/mine/SKILL.md")).data.provenance.source, "user");
+  });
+});
+
 test("cleanup: removes repeats, merges a nearly full memory, archives only unused skills the agent wrote", async () => {
   const filler = Array.from({ length: 60 }, (_, i) => `- Fact number ${i} about the harbour survey and its many details`).join("\n");
   const merged = Array.from({ length: 20 }, (_, i) => `Merged fact ${i} about the harbour survey and the tides`);
@@ -441,6 +617,95 @@ test("cleanup refuses a merge that grows the file or throws most of it away", as
       assert.equal(read(home, "Memory/MEMORY.md"), original);
       assert.match(report.actions[0]!, /nearly full and could not be merged automatically/);
     });
+  }
+});
+
+test("a merge keeps headings and paragraphs in place and merges each list on its own", async () => {
+  const family = ["- Has a sister called Ingrid who lives in Tromsø", "- Has a son called Erik, born 2015", "- Has a son called Erik who was born in 2015"];
+  const work = ["- Works as a marine surveyor at the harbour office", "- Works at the harbour office as a marine surveyor", "- Leads the survey team on Mondays and Thursdays"];
+  const file = (f: string[], w: string[]) => ["# User", "", "## Family", ...f, "", "Never call me before 9 in the morning, and never on Sundays.", "", "## Work", ...w, ""].join("\n");
+  const original = file(family, work);
+  const config = { config: { memory: { user_max_chars: 400 } } };
+
+  // the model only removes one repeat from each list: nothing else changes
+  await withApp([{ content: `${family[0]}\n${family[1]}` }, { content: `${work[0]}\n${work[2]}` }], async ({ app, home, provider }) => {
+    fs.writeFileSync(v(home, "Memory/USER.md"), original);
+    const report = await app.learner.curate();
+    assert.match(report.actions.join("; "), /merged USER\.md/);
+    assert.equal(read(home, "Memory/USER.md"), file([family[0]!, family[1]!], [work[0]!, work[2]!]));
+    assert.equal(provider.seen.length, 2, "one request per list");
+    assert.ok(provider.seen.every((s) => !(s.messages[1] as any).content.includes("#")), "headings are never sent to be rewritten");
+  }, config);
+
+  // a list that comes back with almost nothing left is kept as it was; the other one is still merged
+  await withApp([{ content: "- Family" }, { content: `${work[0]}\n${work[2]}` }], async ({ app, home }) => {
+    fs.writeFileSync(v(home, "Memory/USER.md"), original);
+    await app.learner.curate();
+    assert.equal(read(home, "Memory/USER.md"), file(family, [work[0]!, work[2]!]));
+  }, config);
+
+  // a merge that still does not fit is not written
+  await withApp([{ content: `${family[0]}\n${family[1]}` }, { content: `${work[0]}\n${work[2]}` }], async ({ app, home }) => {
+    fs.writeFileSync(v(home, "Memory/USER.md"), original);
+    const report = await app.learner.curate();
+    assert.equal(read(home, "Memory/USER.md"), original);
+    assert.match(report.actions.join("; "), /nearly full and could not be merged automatically/);
+  }, { config: { memory: { user_max_chars: 250 } } });
+});
+
+test("a merge leaves nested lists and code blocks alone, stops once there is room, keeps what it merged, and keeps CRLF", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openhermes-merge-"));
+  const file = path.join(dir, "USER.md");
+  // a provider that answers from a list and records what it was sent; a thrown error stands for a failed request
+  const model = (replies: (string | Error)[]) => {
+    const sent: string[] = [];
+    return {
+      sent,
+      provider: {
+        chat: async (messages: any[]) => {
+          sent.push(messages[1].content);
+          const r = replies.shift();
+          if (r instanceof Error) throw r;
+          return { content: r ?? "", toolCalls: [] };
+        },
+      } as any,
+    };
+  };
+  const pad = (n: number) => Array.from({ length: n }, (_, i) => `- Fact ${i} about the harbour survey`);
+  try {
+    // nested sub-items and list lines in a code block are never sent; the plain list is
+    const nested = ["## Pets", "- Has a dog", "  - called Rex", "- Has a dog named Rex", "", "```md", "- not a fact", "- not a fact either", "```", "", "## Facts", ...pad(4), ""].join("\n");
+    fs.writeFileSync(file, nested);
+    let m = model([pad(2).join("\n")]);
+    assert.ok(await consolidateMemory(m.provider, file, nested.length));
+    assert.equal(m.sent.length, 1);
+    assert.ok(!m.sent[0]!.includes("Rex") && !m.sent[0]!.includes("not a fact"));
+    assert.equal(fs.readFileSync(file, "utf8"), nested.replace(pad(4).join("\n"), pad(2).join("\n")));
+
+    // three lists: once the first merge makes room, the others are not sent
+    const three = ["# A", ...pad(6), "# B", ...pad(6), "# C", ...pad(6), ""].join("\n");
+    fs.writeFileSync(file, three);
+    m = model([pad(2).join("\n")]);
+    assert.ok(await consolidateMemory(m.provider, file, Math.ceil(three.length / 0.8 * 0.9)));
+    assert.equal(m.sent.length, 1, "merging stops once the file is no longer nearly full");
+
+    // a failed request keeps the merges made before it
+    fs.writeFileSync(file, three);
+    m = model([pad(2).join("\n"), new Error("the model is not reachable")]);
+    const action = await consolidateMemory(m.provider, file, Math.floor(three.length * 0.9));
+    assert.match(action!, /could not be merged: the model is not reachable/);
+    assert.equal(fs.readFileSync(file, "utf8"), three.replace(pad(6).join("\n"), pad(2).join("\n")));
+    // and with nothing merged, the error is passed on as before
+    fs.writeFileSync(file, three);
+    await assert.rejects(consolidateMemory(model([new Error("down")]).provider, file, three.length), /down/);
+
+    // line endings are kept
+    const crlf = ["# Facts", ...pad(4), ""].join("\r\n");
+    fs.writeFileSync(file, crlf);
+    assert.ok(await consolidateMemory(model([pad(2).join("\n")]).provider, file, crlf.length));
+    assert.equal(fs.readFileSync(file, "utf8"), ["# Facts", ...pad(2), ""].join("\r\n"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 

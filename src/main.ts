@@ -581,7 +581,11 @@ export async function main(argv: string[]): Promise<number> {
       const sub = rest[0] ?? "status";
       if (!["on", "off", "status"].includes(sub)) throw new Error("Use: openhermes autostart on | off | status");
       const st = sub === "status" ? autostartStatus(home) : setAutostart(home, sub === "on");
-      if (!st.enabled) console.log("The gateway does not start when you log in.");
+      if (st.removedStale) console.log(`Removed the startup entry for ${st.removedStale}, which no longer holds an OpenHermes installation.`);
+      else if (sub === "off" && st.enabled && !st.forThisHome) {
+        const how = st.home ? `run \`openhermes autostart off --home "${st.home}"\`` : `remove ${st.where} by hand`;
+        console.log(`The startup entry belongs to a different home folder (${st.home || st.command}); left as it is. To remove it, ${how}.`);
+      } else if (!st.enabled) console.log("The gateway does not start when you log in.");
       else if (st.forThisHome) console.log(`The gateway starts when you log in.\n  ${st.where}`);
       else console.log(`A startup entry exists, but for a different home folder:\n  ${st.command}\nRun \`openhermes autostart on\` to point it at this one.`);
       return 0;

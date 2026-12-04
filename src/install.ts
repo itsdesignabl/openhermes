@@ -49,7 +49,16 @@ export function describeVersion(v: VersionInfo): string {
 const RUN_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
 export type AutostartOptions = { name?: string; node?: string; cli?: string };
-export type AutostartState = { enabled: boolean; command: string; where: string; forThisHome: boolean };
+export type AutostartState = {
+  enabled: boolean;
+  command: string;
+  where: string;
+  /** The home folder the entry starts the gateway for, as written after --home ("" when it has none). */
+  home: string;
+  forThisHome: boolean;
+  /** Set when switching off removed an entry whose home folder no longer holds an installation. */
+  removedStale?: string;
+};
 
 function autostartCommand(home: Home, o: AutostartOptions, quote = (arg: string) => `"${arg}"`): string {
   const node = o.node ?? nodeProgram(home);
@@ -87,6 +96,20 @@ function fromOldExec(exec: string): string {
   return exec.replace(/\\([\\$`])/g, "$1");
 }
 
+/** Whether two spellings of a folder name the same place: Windows ignores case and has other spellings (8.3 names, junctions). */
+function samePath(a: string, b: string): boolean {
+  const real = (p: string) => {
+    const full = path.resolve(p);
+    try {
+      return fs.realpathSync.native(full);
+    } catch {
+      return full;
+    }
+  };
+  const [x, y] = [real(a), real(b)];
+  return process.platform === "win32" ? x.toLowerCase() === y.toLowerCase() : x === y;
+}
+
 function requireSupported(): void {
   if (process.platform !== "win32" && process.platform !== "linux") {
     throw new Error("Starting at login is not supported on this system yet. Run `openhermes gateway start` after you log in.");
@@ -95,6 +118,9 @@ function requireSupported(): void {
 
 export function autostartStatus(home: Home, o: AutostartOptions = {}): AutostartState {
   requireSupported();
+  // the home is the last argument; [^] also takes a newline in it
+  const homeOf = (command: string) => /--home "([^]*)"/.exec(command)?.[1] ?? "";
+  const isFor = (command: string) => !!homeOf(command) && samePath(homeOf(command), home.root);
   const name = o.name ?? "OpenHermes";
   let command = "";
   let where: string;
@@ -109,15 +135,27 @@ export function autostartStatus(home: Home, o: AutostartOptions = {}): Autostart
       command = fromExec(exec);
       // an entry written by an older version that only reads right the old way, such as one with %% in its path
       const old = fromOldExec(exec);
-      if (!command.includes(`"${home.root}"`) && old.includes(`"${home.root}"`)) command = old;
+      if (!isFor(command) && isFor(old)) command = old;
     } catch {}
   }
-  return { enabled: !!command, command, where, forThisHome: command.includes(`"${home.root}"`) };
+  return { enabled: !!command, command, where, home: homeOf(command), forThisHome: isFor(command) };
 }
 
 export function setAutostart(home: Home, on: boolean, o: AutostartOptions = {}): AutostartState {
   requireSupported();
   const name = o.name ?? "OpenHermes";
+  // There is one startup entry per user. When it starts another installation, switching this one
+  // off (or uninstalling it) must not take away that installation's start at login.
+  // An entry for a home folder that no longer holds an installation (deleted or moved) starts nothing
+  // and could not be removed from anywhere else, so it goes.
+  let removedStale: string | undefined;
+  if (!on) {
+    const current = autostartStatus(home, o);
+    if (current.enabled && !current.forThisHome) {
+      if (!current.home || fs.existsSync(path.join(current.home, "runtime"))) return current;
+      removedStale = current.home;
+    }
+  }
   if (process.platform === "win32") {
     const args = on ? ["add", RUN_KEY, "/v", name, "/t", "REG_SZ", "/d", autostartCommand(home, o), "/f"] : ["delete", RUN_KEY, "/v", name, "/f"];
     const r = spawnSync("reg", args, { encoding: "utf8", windowsHide: true });
@@ -130,7 +168,7 @@ export function setAutostart(home: Home, on: boolean, o: AutostartOptions = {}):
       fs.writeFileSync(file, `[Desktop Entry]\nType=Application\nName=OpenHermes gateway\nComment=Starts the OpenHermes gateway when you log in\nExec=${toExec(autostartCommand(home, o, quoteForExec))}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n`);
     } else fs.rmSync(file, { force: true });
   }
-  return autostartStatus(home, o);
+  return { ...autostartStatus(home, o), removedStale };
 }
 
 // ---------------------------------------------------------------------------

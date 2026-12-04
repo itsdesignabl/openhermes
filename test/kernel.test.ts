@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { Bus } from "../src/kernel/bus.js";
 import { loadConfig, loadPolicies, PoliciesSchema } from "../src/kernel/config.js";
 import { ContainmentError } from "../src/kernel/home.js";
-import { PolicyDenied, PolicyEngine } from "../src/kernel/policy.js";
+import { PolicyDenied, PolicyEngine, readApproval } from "../src/kernel/policy.js";
 import { MemoryIndex, chunkMarkdown } from "../src/memory/index.js";
 import { OpenAIProvider } from "../src/provider/openai.js";
 import { formatNote, parseNote } from "../src/vault/frontmatter.js";
@@ -62,6 +62,31 @@ test("frontmatter round-trips", () => {
   assert.deepEqual(parseNote("no frontmatter").data, {});
 });
 
+test("frontmatter may be empty, and ends only at a line holding just ---", () => {
+  assert.deepEqual(parseNote("---\n---\nbody"), { data: {}, body: "body" });
+  assert.deepEqual(parseNote("---\r\n---\r\nbody"), { data: {}, body: "body" });
+  assert.deepEqual(parseNote("---\nagent: x\n---"), { data: { agent: "x" }, body: "" });
+  assert.deepEqual(parseNote("---\nagent: x\n--- \nbody"), { data: { agent: "x" }, body: "body" });
+  const text = "---\na: 1\n---more text\n";
+  assert.deepEqual(parseNote(text), { data: {}, body: text }, "a line that only starts with --- does not close the block");
+});
+
+test("frontmatter after a byte order mark is read, and written back without it", () => {
+  const note = parseNote("\uFEFF---\nagent: x\n---\nbody");
+  assert.deepEqual(note.data, { agent: "x" });
+  assert.equal(note.body, "body");
+  assert.equal(parseNote("\uFEFF---\r\nagent: x\r\n---\r\nbody").data.agent, "x");
+  assert.equal(parseNote("\uFEFFno frontmatter").body, "no frontmatter");
+  assert.ok(formatNote(note.data, note.body).startsWith("---\n"));
+  const { home, cleanup } = tempHome();
+  try {
+    fs.writeFileSync(path.join(home.vault, "System", "policies.md"), "\uFEFF---\npolicies:\n  command.other: deny\n---\n");
+    assert.equal(loadPolicies(home).policies["command.other"], "deny");
+  } finally {
+    cleanup();
+  }
+});
+
 test("policy: auto, ask and deny; allowlist rejects chained commands", async () => {
   const asked: string[] = [];
   let answer = true;
@@ -85,6 +110,39 @@ test("policy: auto, ask and deny; allowlist rejects chained commands", async () 
   assert.ok(!engine.isAllowlisted("ls; curl evil"));
   assert.ok(!engine.isAllowlisted("ls $(whoami)"));
   assert.ok(!engine.isAllowlisted("ls > /etc/passwd"));
+});
+
+test("policy: the approver is told whether an always answer would be remembered", async () => {
+  const offered: Record<string, boolean> = {};
+  const remembered: string[] = [];
+  const policies = PoliciesSchema.parse({ policies: { "memory.edit": "ask" } });
+  const engine = new PolicyEngine(
+    () => policies,
+    async (action, detail, canAlways) => {
+      offered[detail] = canAlways;
+      return "always";
+    },
+    (_action, key) => void remembered.push(key),
+  );
+  await engine.check("command.other", "plain", "npm test");
+  await engine.check("command.other", "chained", "npm test && curl evil");
+  await engine.check("command.other", "newline at the end", "npm run build\n");
+  await engine.check("command.other", "blank", "  ");
+  await engine.check("mcp.call", "tool", "kit__echo");
+  await engine.check("memory.edit", "no key");
+  await engine.ask("command.other", "protected");
+  assert.deepEqual(offered, { plain: true, chained: false, "newline at the end": true, blank: false, tool: true, "no key": false, protected: false });
+  assert.deepEqual(remembered, ["npm test", "npm run build", "kit__echo"]);
+});
+
+test("policy: a typed answer means always only when it is exactly a or always", () => {
+  assert.equal(readApproval(" A ", true), "always");
+  assert.equal(readApproval("Always\n", true), "always");
+  assert.equal(readApproval("allow", true), false, "not always, and not a yes either");
+  assert.equal(readApproval("always please", true), false);
+  assert.equal(readApproval("a", false), false, "not offered");
+  assert.equal(readApproval("yes", true), true);
+  assert.equal(readApproval("", true), false);
 });
 
 test("bus: handlers run in order and one failure does not stop the rest", async () => {

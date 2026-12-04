@@ -4,6 +4,7 @@ import path from "node:path";
 import type { App } from "../app.js";
 import type { Channel, Inbound } from "../channels/types.js";
 import { readSecret } from "../kernel/config.js";
+import { alwaysWhat } from "../kernel/policy.js";
 import { GatewayHttp } from "./http.js";
 import { Pairing } from "./pairing.js";
 import { HEARTBEAT_OK, Scheduler, type ScheduledRun } from "./scheduler.js";
@@ -213,7 +214,7 @@ export class Gateway {
     const command = m.text.trim().toLowerCase();
     if (command === "/new" || command === "/reset") {
       // waits for a turn still running in this chat, so the reset cannot cut it off halfway
-      await this.app.resetWhenIdle(conversation);
+      await this.app.resetWhenIdle(conversation, agent);
       this.app.conversation(conversation, agent, true);
       return channel.send(m.peer, "Started a new conversation.");
     }
@@ -245,7 +246,7 @@ export class Gateway {
         conversation,
         agent,
         persist: true,
-        approver: (action, detail) => this.askPeer(m.channel, m.peer, action, detail),
+        approver: (action, detail, canAlways) => this.askPeer(m.channel, m.peer, action, detail, canAlways),
       });
       await channel.send(m.peer, result.text.trim() || "(I have nothing to add.)");
     } catch (err) {
@@ -257,13 +258,12 @@ export class Gateway {
   }
 
   /** Ask for approval in a chat and wait for a yes or no. No answer within the time limit counts as no. */
-  async askPeer(channelName: string, peer: string, action: string, detail: string): Promise<boolean | "always"> {
+  async askPeer(channelName: string, peer: string, action: string, detail: string, canAlways = false): Promise<boolean | "always"> {
     const channel = this.channels.get(channelName);
     if (!channel) return false;
     const key = `${channelName}:${peer}`;
     if (this.approvals.has(key)) return false;
     const timeoutS = this.app.config.gateway.approval_timeout_s;
-    const canAlways = action.startsWith("command.");
     // Register the question before sending it, so even an immediate reply is taken as the answer.
     const answer = new Promise<boolean | "always">((resolve) => {
       const timer = setTimeout(() => {
@@ -274,7 +274,7 @@ export class Gateway {
       this.approvals.set(key, { resolve, timer, canAlways });
     });
     try {
-      await channel.send(peer, `Approval needed (${action}):\n${detail}\n\nReply yes or no${canAlways ? ", or always to allow this command from now on" : ""}.`);
+      await channel.send(peer, `Approval needed (${action}):\n${detail}\n\nReply yes or no${canAlways ? `, or always to allow ${alwaysWhat(action)} from now on` : ""}.`);
     } catch (err) {
       const pending = this.approvals.get(key);
       if (pending) {
@@ -299,11 +299,12 @@ export class Gateway {
   async runScheduled(r: ScheduledRun): Promise<string> {
     const target = this.resolveTarget(r.target, r.agent);
     const conversation = `${r.agent}:${r.kind}:${r.name}`;
-    this.app.newSession(conversation);
+    // waits for the previous run of this job, if it is still going, so its conversation is not cleared under it
+    await this.app.resetWhenIdle(conversation, r.agent);
     const result = await this.app.send(r.prompt, {
       conversation,
       agent: r.agent,
-      approver: target ? (action, detail) => this.askPeer(target.channel.name, target.peer, action, detail) : undefined,
+      approver: target ? (action, detail, canAlways) => this.askPeer(target.channel.name, target.peer, action, detail, canAlways) : undefined,
       systemNote:
         r.kind === "job"
           ? `This is the scheduled job '${r.name}', not a live message. Nobody is waiting to answer questions. Your reply is delivered to the user as the job's result.`

@@ -49,7 +49,16 @@ export function describeVersion(v: VersionInfo): string {
 const RUN_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
 export type AutostartOptions = { name?: string; node?: string; cli?: string };
-export type AutostartState = { enabled: boolean; command: string; where: string; forThisHome: boolean };
+export type AutostartState = {
+  enabled: boolean;
+  command: string;
+  where: string;
+  /** The home folder the entry starts the gateway for, as written after --home ("" when it has none). */
+  home: string;
+  forThisHome: boolean;
+  /** Set when switching off removed an entry whose home folder no longer holds an installation. */
+  removedStale?: string;
+};
 
 function autostartCommand(home: Home, o: AutostartOptions): string {
   const node = o.node ?? nodeProgram(home);
@@ -60,6 +69,20 @@ function autostartCommand(home: Home, o: AutostartOptions): string {
 function desktopFile(name: string): string {
   const config = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
   return path.join(config, "autostart", `${name.toLowerCase()}.desktop`);
+}
+
+/** Whether two spellings of a folder name the same place: Windows ignores case and has other spellings (8.3 names, junctions). */
+function samePath(a: string, b: string): boolean {
+  const real = (p: string) => {
+    const full = path.resolve(p);
+    try {
+      return fs.realpathSync.native(full);
+    } catch {
+      return full;
+    }
+  };
+  const [x, y] = [real(a), real(b)];
+  return process.platform === "win32" ? x.toLowerCase() === y.toLowerCase() : x === y;
 }
 
 function requireSupported(): void {
@@ -80,15 +103,31 @@ export function autostartStatus(home: Home, o: AutostartOptions = {}): Autostart
   } else {
     where = desktopFile(name);
     try {
-      command = /^Exec=(.*)$/m.exec(fs.readFileSync(where, "utf8"))?.[1] ?? "";
+      // the desktop file has a backslash before $, ` and \ (see setAutostart); the command is without them
+      command = (/^Exec=(.*)$/m.exec(fs.readFileSync(where, "utf8"))?.[1] ?? "").replace(/\\([\\$`"])/g, "$1");
     } catch {}
   }
-  return { enabled: !!command, command, where, forThisHome: command.includes(`"${home.root}"`) };
+  const entryHome = /--home "(.*)"/.exec(command)?.[1] ?? "";
+  return { enabled: !!command, command, where, home: entryHome, forThisHome: !!entryHome && samePath(entryHome, home.root) };
 }
 
 export function setAutostart(home: Home, on: boolean, o: AutostartOptions = {}): AutostartState {
   requireSupported();
   const name = o.name ?? "OpenHermes";
+  // There is one startup entry per user. When it starts another installation, switching this one
+  // off (or uninstalling it) must not take away that installation's start at login.
+  // An entry for a home folder that no longer holds an installation (deleted or moved) starts nothing
+  // and could not be removed from anywhere else, so it goes. The runtime folder alone is no sign of
+  // that: `update` moves it away for a moment, so only a home with neither its vault nor its data counts.
+  let removedStale: string | undefined;
+  if (!on) {
+    const current = autostartStatus(home, o);
+    if (current.enabled && !current.forThisHome) {
+      const gone = !!current.home && !["vault", "data"].some((d) => fs.existsSync(path.join(current.home, d)));
+      if (!gone) return current;
+      removedStale = current.home;
+    }
+  }
   if (process.platform === "win32") {
     const args = on ? ["add", RUN_KEY, "/v", name, "/t", "REG_SZ", "/d", autostartCommand(home, o), "/f"] : ["delete", RUN_KEY, "/v", name, "/f"];
     const r = spawnSync("reg", args, { encoding: "utf8", windowsHide: true });
@@ -102,7 +141,7 @@ export function setAutostart(home: Home, on: boolean, o: AutostartOptions = {}):
       fs.writeFileSync(file, `[Desktop Entry]\nType=Application\nName=OpenHermes gateway\nComment=Starts the OpenHermes gateway when you log in\nExec=${exec}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n`);
     } else fs.rmSync(file, { force: true });
   }
-  return autostartStatus(home, o);
+  return { ...autostartStatus(home, o), removedStale };
 }
 
 // ---------------------------------------------------------------------------

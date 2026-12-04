@@ -34,8 +34,11 @@ export interface Job {
 
 interface State {
   heartbeat: Record<string, number>;
-  jobs: Record<string, { lastRun: number; status: string }>;
+  /** `ranFor`: for a one-time job, the `at` time (ISO) that run was for. */
+  jobs: Record<string, { lastRun: number; status: string; ranFor?: string }>;
 }
+
+const DAY = 86_400_000;
 
 /** True when HEARTBEAT.md has nothing to do: only headings, comments, blank lines or empty list items. */
 export function heartbeatIsEmpty(text: string): boolean {
@@ -136,21 +139,28 @@ export class Scheduler {
     });
   }
 
+  /** Whether a one-time job has already run for its current `at` time. */
+  private ranForAt(job: Job): boolean {
+    const last = this.state.jobs[job.file];
+    if (!last) return false;
+    // state written before `ranFor` was kept: the run counts if it came at or after that time
+    return last.ranFor !== undefined ? last.ranFor === job.at!.toISOString() : last.lastRun >= job.at!.getTime();
+  }
+
   /** When each job last ran and when it runs next, for status output. */
   describe(now = new Date()): { name: string; agent: string; next: string; last: string }[] {
     return this.jobs().map((j) => {
       const last = this.state.jobs[j.file];
-      const next = j.schedule
-        ? nextRun(j.schedule, now)
-        : j.every
-          ? new Date((last?.lastRun ?? this.firstSeen.get(j.file) ?? now.getTime()) + j.every)
-          : last
-            ? null
-            : j.at!;
+      let next: string;
+      if (j.schedule) next = nextRun(j.schedule, now)?.toISOString() ?? "done";
+      else if (j.every) next = new Date((last?.lastRun ?? this.firstSeen.get(j.file) ?? now.getTime()) + j.every).toISOString();
+      // a one-time job: a failed run is not tried again, and one more than a day late is not run at all
+      else if (this.ranForAt(j)) next = last!.status === "failed" ? "failed" : "done";
+      else next = now.getTime() - j.at!.getTime() >= DAY ? "missed" : j.at!.toISOString();
       return {
         name: j.name,
         agent: j.agent,
-        next: next ? next.toISOString() : "done",
+        next,
         last: last ? `${new Date(last.lastRun).toISOString()} (${last.status})` : "never",
       };
     });
@@ -199,14 +209,17 @@ export class Scheduler {
       } else if (job.every) {
         due = t - (last ?? this.firstSeen.get(job.file)!) >= job.every;
       } else if (job.at) {
-        due = last === undefined && job.at.getTime() <= t && t - job.at.getTime() < 86_400_000;
+        // Due when it has not run for its current time, so a note given a new `at:` runs again.
+        const at = job.at.getTime();
+        due = !this.ranForAt(job) && at <= t && t - at < DAY;
       }
       if (!due) continue;
-      this.state.jobs[job.file] = { lastRun: t, status: "running" };
+      const ranFor = job.at?.toISOString();
+      this.state.jobs[job.file] = { lastRun: t, status: "running", ranFor };
       this.save();
       start(`job:${job.file}`, async () => {
         const status = await this.execute({ kind: "job", name: job.name, agent: job.agent, prompt: job.prompt, target: job.target });
-        this.state.jobs[job.file] = { lastRun: t, status };
+        this.state.jobs[job.file] = { lastRun: t, status, ranFor };
         this.save();
       });
     }

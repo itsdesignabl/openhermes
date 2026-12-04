@@ -593,6 +593,79 @@ test("jobs: run when due, once per slot, deliver to their target; broken notes a
   );
 });
 
+test("a one-time job given a new time after it ran runs again at that time", async () => {
+  await withGateway([{ content: "First." }, { content: "Second." }], async ({ gateway, chan, provider, home }) => {
+    const note = path.join(home.vault, "Jobs", "reminder.md");
+    const base = Date.now() + 3_600_000;
+    const at = (minutes: number) => new Date(base + minutes * 60_000);
+    const iso = (d: Date) => new Date(d.getTime() - d.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+    const write = (d: Date) => fs.writeFileSync(note, `---\nat: ${iso(d)}\ntarget: fake:42\n---\n\nRemind me.\n`);
+
+    write(at(1));
+    await gateway.scheduler.tick(at(2));
+    assert.deepEqual(chan.texts(), ["First."]);
+    assert.equal(gateway.scheduler.describe(at(3))[0]!.next, "done");
+    await gateway.scheduler.tick(at(3));
+    assert.equal(provider.seen.length, 1, "it does not run twice for the same time");
+
+    write(at(10));
+    assert.equal(gateway.scheduler.describe(at(4))[0]!.next, new Date(iso(at(10))).toISOString(), "the new time is shown as next");
+    await gateway.scheduler.tick(at(5));
+    assert.equal(provider.seen.length, 1, "not before the new time");
+    await gateway.scheduler.tick(at(11));
+    assert.deepEqual(chan.texts(), ["First.", "Second."]);
+    assert.equal(gateway.scheduler.describe(at(12))[0]!.next, "done");
+  });
+});
+
+test("one-time jobs: moved earlier runs again, more than a day late is missed, a failed run is shown as failed", async () => {
+  await withGateway([{ content: "First." }, { content: "Moved." }, { content: "Broken." }, { content: "Old state." }], async ({ gateway, chan, provider, home }) => {
+    const note = path.join(home.vault, "Jobs", "reminder.md");
+    const base = Date.now() + 3_600_000;
+    const at = (minutes: number) => new Date(base + minutes * 60_000);
+    const iso = (d: Date) => new Date(d.getTime() - d.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+    const write = (d: Date) => fs.writeFileSync(note, `---\nat: ${iso(d)}\ntarget: fake:42\n---\n\nRemind me.\n`);
+    const next = (now: Date) => gateway.scheduler.describe(now)[0]!.next;
+
+    write(at(10));
+    await gateway.scheduler.tick(at(11));
+    assert.deepEqual(chan.texts(), ["First."]);
+    // moved to a time before that run: it has not run for this time yet
+    write(at(5));
+    assert.equal(next(at(12)), new Date(iso(at(5))).toISOString());
+    await gateway.scheduler.tick(at(12));
+    assert.deepEqual(chan.texts(), ["First.", "Moved."]);
+    assert.equal(next(at(13)), "done");
+
+    // more than a day in the past: missed, and not run
+    write(at(-2 * 24 * 60));
+    assert.equal(next(at(14)), "missed");
+    await gateway.scheduler.tick(at(14));
+    assert.equal(provider.seen.length, 2);
+
+    // a run that fails is shown as failed, and not tried again
+    write(at(20));
+    const send = chan.send;
+    chan.send = async () => {
+      throw new Error("the chat is down");
+    };
+    await gateway.scheduler.tick(at(21));
+    chan.send = send;
+    assert.equal(next(at(22)), "failed");
+    assert.match(gateway.scheduler.describe(at(22))[0]!.last, /\(failed\)$/);
+    await gateway.scheduler.tick(at(22));
+    assert.equal(provider.seen.length, 3);
+
+    // state saved before the run's time was kept: a run at or after the time counts
+    write(at(30));
+    (gateway.scheduler as any).state.jobs["reminder.md"] = { lastRun: at(31).getTime(), status: "delivered" };
+    assert.equal(next(at(32)), "done");
+    (gateway.scheduler as any).state.jobs["reminder.md"] = { lastRun: at(25).getTime(), status: "delivered" };
+    await gateway.scheduler.tick(at(32));
+    assert.equal(chan.texts().at(-1), "Old state.");
+  });
+});
+
 test("a scheduled run with nobody to ask declines anything that needs approval", async () => {
   await withGateway(
     [{ calls: [{ name: "run_command", args: { command: "node -e \"require('fs').writeFileSync('job.txt','x')\"" } }] }, { content: "Could not run it." }],

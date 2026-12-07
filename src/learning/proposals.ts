@@ -84,7 +84,9 @@ export function hasExecutableSteps(body: string): boolean {
 export function looksLikeSecret(text: string): boolean {
   return (
     /\b(pass(word|phrase)?|api[ _-]?key|secret|token|pin)\b\s*(is|=|:)\s*\S+/i.test(text) ||
-    /\b(sk|pk|ghp|gho|xox[abp])[-_][A-Za-z0-9_-]{16,}/.test(text) ||
+    // A name such as AWS_SECRET_ACCESS_KEY or AUTH_TOKEN has no word boundary around the word.
+    /(?:^|[\s"'`])[A-Za-z0-9_.-]*(?:secret|password|passphrase|token|api[_-]?key)[A-Za-z0-9_.-]*\s*[:=]\s*\S/i.test(text) ||
+    /\b(sk|pk|ghp|gho|github_pat|xox[abp])[-_][A-Za-z0-9_-]{16,}/.test(text) ||
     /-----BEGIN [A-Z ]*PRIVATE KEY( BLOCK)?-----/.test(text)
   );
 }

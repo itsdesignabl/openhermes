@@ -22,7 +22,20 @@ export function alwaysWhat(action: string): string {
 export function readApproval(reply: string, canAlways: boolean): Approval {
   const r = reply.trim().toLowerCase();
   if (canAlways && (r === "a" || r === "always")) return "always";
-  return /^y/.test(r);
+  return r === "y" || r === "yes";
+}
+
+/**
+ * A chat reply to an approval question. `null` means it was not an answer, so the question stays open.
+ * "always" counts only on its own: "always no" is a refusal someone is still typing, not a permanent
+ * allow. "allow me a minute" is not a yes; "yes please" is.
+ */
+export function readChatApproval(reply: string, canAlways: boolean): Approval | null {
+  const answer = reply.trim().toLowerCase();
+  if (canAlways && answer === "always") return "always";
+  if (/^(y|yes|ok)\b/.test(answer) || answer === "allow" || answer === "approve") return true;
+  if (/^(n|no|deny|decline|stop)\b/.test(answer)) return false;
+  return null;
 }
 
 export class PolicyDenied extends Error {

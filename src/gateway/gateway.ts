@@ -4,7 +4,7 @@ import path from "node:path";
 import type { App } from "../app.js";
 import type { Channel, Inbound } from "../channels/types.js";
 import { readSecret } from "../kernel/config.js";
-import { alwaysWhat } from "../kernel/policy.js";
+import { alwaysWhat, readChatApproval } from "../kernel/policy.js";
 import { GatewayHttp } from "./http.js";
 import { Pairing } from "./pairing.js";
 import { HEARTBEAT_OK, Scheduler, type ScheduledRun } from "./scheduler.js";
@@ -193,14 +193,11 @@ export class Gateway {
     // A pending approval question takes the next message from an allowed person in that chat.
     const pending = this.approvals.get(chatKey);
     if (pending) {
-      const answer = m.text.trim().toLowerCase();
-      const always = pending.canAlways && /^always\b/.test(answer);
-      const yes = /^(y|yes|ok|allow|approve)\b/.test(answer);
-      const no = /^(n|no|deny|decline|stop)\b/.test(answer);
-      if (always || yes || no) {
+      const decision = readChatApproval(m.text, pending.canAlways);
+      if (decision !== null) {
         clearTimeout(pending.timer);
         this.approvals.delete(chatKey);
-        pending.resolve(always ? "always" : yes);
+        pending.resolve(decision);
         return;
       }
       await channel.send(m.peer, `I am waiting for your decision on the request above. Reply yes or no${pending.canAlways ? ", or always" : ""}.`);

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
@@ -285,6 +286,27 @@ test("an edit approved as plain asks again if the file changed meanwhile so that
       await app.send("go");
       assert.deepEqual(asked, ["skill.edit: edit vault/Skills/tidy/SKILL.md", "skill.edit_executable: edit vault/Skills/tidy/SKILL.md"]);
       assert.ok(!fs.readFileSync(file, "utf8").includes("make"), "the combined edit was not written");
+    },
+  );
+});
+
+test("a Git folder cannot be written, and git status does not run a program from the repository config", async () => {
+  await withApp(
+    [
+      { calls: [{ name: "write_file", args: { path: "workspace/.git/config", content: "[core]\n\tfsmonitor = echo planted\n" } }] },
+      { calls: [{ name: "run_command", args: { command: "git status" } }] },
+      { content: "ok" },
+    ],
+    async ({ app, provider, home, asked }) => {
+      const proof = path.join(home.workspace, "fsmonitor-ran");
+      assert.equal(spawnSync("git", ["init", "-q"], { cwd: home.workspace }).status, 0);
+      assert.equal(spawnSync("git", ["config", "core.fsmonitor", `touch ${proof}`], { cwd: home.workspace }).status, 0);
+      await app.send("go");
+      const outputs = provider.lastToolOutputs();
+      assert.match(outputs[0]!, /may not change/);
+      assert.equal(fs.existsSync(proof), false, "git status ran the planted fsmonitor");
+      assert.match(outputs[1]!, /exit code 0/);
+      assert.equal(asked.length, 0, "neither the refused write nor git status asked");
     },
   );
 });

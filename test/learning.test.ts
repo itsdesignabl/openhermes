@@ -7,6 +7,7 @@ import { App } from "../src/app.js";
 import { Gateway } from "../src/gateway/gateway.js";
 import { consolidateMemory, curate, dropDuplicateLines, readUsage } from "../src/learning/curator.js";
 import { listInbox } from "../src/learning/inbox.js";
+import { maskSecrets } from "../src/import/importer.js";
 import { hasExecutableSteps, looksLikeSecret, skillSlug } from "../src/learning/proposals.js";
 import { parseNote } from "../src/vault/frontmatter.js";
 import { ScriptedProvider, tempHome } from "./helpers.js";
@@ -99,8 +100,12 @@ test("what counts as executable, as a secret, and as a skill name", () => {
   ];
   for (const s of notRunnable) assert.ok(!hasExecutableSteps(s), s);
 
-  for (const s of ["my password is hunter2", "API key: abc123", "token=xyz", "sk-abcdefghijklmnopqrstuv", "-----BEGIN RSA PRIVATE KEY-----", "-----BEGIN PGP PRIVATE KEY BLOCK-----"]) assert.ok(looksLikeSecret(s), s);
+  for (const s of ["my password is hunter2", "API key: abc123", "token=xyz", "sk-abcdefghijklmnopqrstuv", "-----BEGIN RSA PRIVATE KEY-----", "-----BEGIN PGP PRIVATE KEY BLOCK-----", "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "AUTH_TOKEN=abc", "github_pat_11AAAAAAA0bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]) assert.ok(looksLikeSecret(s), s);
   for (const s of ["Prefers short passwords explained in talks", "Keeps the house key under the mat", "Uses token-based pricing"]) assert.ok(!looksLikeSecret(s), s);
+  const wrapped = maskSecrets("api_key: |\n  line-one-secret\n  line-two-secret\nnext: kept\n");
+  assert.ok(!wrapped.text.includes("line-one-secret"));
+  assert.ok(!wrapped.text.includes("line-two-secret"));
+  assert.match(wrapped.text, /next: kept/);
 
   assert.equal(skillSlug("Weekly Report!"), "weekly-report");
   assert.equal(skillSlug("../../etc/passwd"), "etc-passwd");

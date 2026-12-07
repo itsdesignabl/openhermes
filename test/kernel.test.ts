@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { Bus } from "../src/kernel/bus.js";
 import { loadConfig, loadPolicies, PoliciesSchema } from "../src/kernel/config.js";
 import { ContainmentError } from "../src/kernel/home.js";
-import { PolicyDenied, PolicyEngine, readApproval } from "../src/kernel/policy.js";
+import { PolicyDenied, PolicyEngine, readApproval, readChatApproval } from "../src/kernel/policy.js";
 import { MemoryIndex, chunkMarkdown } from "../src/memory/index.js";
 import { OpenAIProvider } from "../src/provider/openai.js";
 import { formatNote, parseNote } from "../src/vault/frontmatter.js";
@@ -142,7 +142,14 @@ test("policy: a typed answer means always only when it is exactly a or always", 
   assert.equal(readApproval("always please", true), false);
   assert.equal(readApproval("a", false), false, "not offered");
   assert.equal(readApproval("yes", true), true);
+  assert.equal(readApproval("yikes", true), false, "only the word y, not a word that starts with it");
+  assert.equal(readApproval("y no", true), false);
   assert.equal(readApproval("", true), false);
+  assert.equal(readChatApproval("always no", true), null);
+  assert.equal(readChatApproval("always", true), "always");
+  assert.equal(readChatApproval("yes please", true), true);
+  assert.equal(readChatApproval("allow me a minute", true), null);
+  assert.equal(readChatApproval("no", true), false);
 });
 
 test("bus: handlers run in order and one failure does not stop the rest", async () => {

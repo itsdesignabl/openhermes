@@ -98,11 +98,15 @@ function protectSystem(ctx: ToolContext, abs: string): void {
   // Decide from the path after links are followed. A link inside the workspace can point at
   // secrets or at a file the agent is not allowed to change, and the name it was given would not say so.
   const lower = realHomePath(ctx, abs);
+  const given = path.relative(ctx.home.root, abs).split(path.sep).join("/").toLowerCase();
+  // `.git` holds programs Git runs by itself (`core.fsmonitor`, hooks). `git status` is allowed without
+  // asking, so a config written here would run on the next status, with no approval.
+  const git = [lower, given].some((rel) => rel.split("/").includes(".git"));
   const writable = lower.startsWith("vault/") || lower.startsWith("workspace/");
   const controlled =
     lower.startsWith("vault/system/") || lower.startsWith("vault/inbox/") || lower.startsWith("vault/.git/") || lower.startsWith("vault/.obsidian/") ||
     /^vault\/agents\/[^/]+\/agent\.md$/.test(lower);
-  if (!writable || controlled) {
+  if (!writable || controlled || git) {
     throw new Error(`The agent may not change ${shown}. Ask the user to edit it.`);
   }
 }

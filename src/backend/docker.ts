@@ -3,6 +3,7 @@ import fs from "node:fs";
 import type { Config } from "../kernel/config.js";
 import type { Home } from "../kernel/home.js";
 import { exec } from "./exec.js";
+import { gitSafetyDockerArgs } from "./git-safety.js";
 import { hitTimeLimit, type Backend, type RunResult } from "./types.js";
 
 /**
@@ -72,7 +73,7 @@ export class DockerBackend implements Backend {
     }
     // `timeout` inside the container ends the command itself; stopping only the docker client would leave it running
     const started = Date.now();
-    const result = await this.docker(["exec", "-w", "/workspace", this.container, "timeout", "-s", "KILL", String(timeoutS), "sh", "-c", command], timeoutS + 15);
+    const result = await this.docker(["exec", "-w", "/workspace", ...gitSafetyDockerArgs(), this.container, "timeout", "-s", "KILL", String(timeoutS), "sh", "-c", command], timeoutS + 15);
     if (hitTimeLimit(result.code, started, timeoutS)) return { code: null, output: `${result.output}\n[stopped: exceeded ${timeoutS}s]`.trim() };
     return result;
   }

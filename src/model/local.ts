@@ -91,7 +91,13 @@ export class LocalModel {
     // in vain, or answer with the wrong model: it makes way for one started as they now say.
     if (this.child && this.child.key !== key) await this.retire(this.child);
     if (stops !== this.stops) throw stopped();
-    if (await healthy(cfg.port)) return this.baseUrl;
+    if (await healthy(cfg.port)) {
+      // After a restart this process has no child. A server it started earlier for these same settings
+      // is recorded beside the log and can be used. Anything else on the port is not the configured model.
+      const ours = (this.child?.key === key && running(this.child)) || this.markerMatches(key);
+      if (ours) return this.baseUrl;
+      throw new Error(`Port ${cfg.port} is already in use by a program that is not the configured model. Stop it, or set local_model.port to a free port.`);
+    }
     if (stops !== this.stops) throw stopped();
     const logDir = path.join(this.home.data, "logs");
     let child = this.child;
@@ -127,6 +133,7 @@ export class LocalModel {
       }
       if (await healthy(cfg.port)) {
         if (stops !== this.stops) throw stopped();
+        this.writeMarker(key);
         return this.baseUrl;
       }
       await new Promise((r) => setTimeout(r, 500));
@@ -152,6 +159,24 @@ export class LocalModel {
     this.child?.proc.kill();
     this.child = undefined;
     this.starting = undefined;
+  }
+
+  /** Which settings the server on this port was started for, so a restart does not adopt a different model. */
+  private markerFile(): string {
+    return path.join(this.home.data, "logs", "llama-server.key");
+  }
+
+  private markerMatches(key: string): boolean {
+    try {
+      return fs.readFileSync(this.markerFile(), "utf8") === key;
+    } catch {
+      return false;
+    }
+  }
+
+  private writeMarker(key: string): void {
+    fs.mkdirSync(path.dirname(this.markerFile()), { recursive: true });
+    fs.writeFileSync(this.markerFile(), key);
   }
 }
 

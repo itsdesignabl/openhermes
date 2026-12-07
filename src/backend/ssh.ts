@@ -48,7 +48,9 @@ export class SshBackend implements Backend {
     const marker = `${EXIT_MARKER}${crypto.randomBytes(6).toString("hex")}_`;
     // Run by sh whatever the login shell on that machine is (fish and csh do not understand `$?`), and
     // exit with the command's own status too, so the code is right even if the marker is cut from long output.
-    const script = `mkdir -p ${shellQuote(this.cfg.workdir)} && cd ${shellQuote(this.cfg.workdir)} && timeout -s KILL ${timeoutS} sh -c ${shellQuote(command)}; st=$?; printf '\\n${marker}%s\\n' "$st" >&2; exit "$st"`;
+    // A shell limit, not GNU `timeout`: macOS and other machines do not have that program, and the command
+    // would otherwise never start. The ssh process is still stopped after timeoutS + 20 if this shell is stuck.
+    const script = `mkdir -p ${shellQuote(this.cfg.workdir)} && cd ${shellQuote(this.cfg.workdir)} && sh -c ${shellQuote(command)} & pid=$!; ( sleep ${timeoutS}; kill -KILL $pid 2>/dev/null ) >/dev/null 2>&1 & waiter=$!; wait $pid; st=$?; kill $waiter 2>/dev/null; wait $waiter 2>/dev/null; printf '\\n${marker}%s\\n' "$st" >&2; exit "$st"`;
     const remote = `sh -c ${shellQuote(script)}`;
     const started = Date.now();
     const raw = await exec(this.cfg.binary, [...this.baseArgs(), remote], { timeoutS: timeoutS + 20 });

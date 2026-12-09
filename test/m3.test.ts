@@ -664,8 +664,12 @@ test("ssh backend: the time limit stops what the command started, with or withou
       return new SshBackend(() => ConfigSchema.parse({ backend: { type: "ssh", ssh: { binary, host: "build.example", workdir: path.join(dir, `${name}-work`) } } }));
     };
     const base = { sh: which("sh"), mkdir: which("mkdir"), sleep: which("sleep"), touch: which("touch") };
+    // only GNU `timeout` is known to stop the whole group; the Rust coreutils' one stops the command alone
+    const gnuTimeout = /GNU coreutils/.test(spawnSync("timeout", ["--version"], { encoding: "utf8" }).stdout ?? "");
     const variants: [string, Record<string, string>][] = [
       ["timeout", { ...base, timeout: which("timeout") }],
+      // a usual Linux machine: `setsid` is used even though `timeout` is there
+      ["linux", { ...base, timeout: which("timeout"), setsid: which("setsid") }],
       ["setsid", { ...base, setsid: which("setsid") }],
       // macOS: no `timeout` or `setsid`, and /bin/sh is bash, whose `set -m` works without a terminal
       ["job-control", { ...base, sh: which("bash") }],
@@ -681,14 +685,14 @@ test("ssh backend: the time limit stops what the command started, with or withou
         assert.match(killed.output, /\[stopped: exceeded 1s\]$/);
         assert.deepEqual(await ssh.run("echo ran; exit 3", 30), { code: 3, output: "ran" }, name);
         await new Promise((r) => setTimeout(r, 2500));
-        assert.equal(fs.existsSync(proof), false, `${name}: the command's background child kept running`);
+        if (name !== "timeout" || gnuTimeout) assert.equal(fs.existsSync(proof), false, `${name}: the command's background child kept running`);
       }),
     );
     // a quick command leaves no timer: its `sleep` is stopped with it
     if (which("pgrep") && which("setsid") && which("bash")) {
       const limit = 4000 + (process.pid % 900);
       const pattern = `sleep ${limit}`;
-      for (const [name, programs] of variants.slice(1)) {
+      for (const [name, programs] of variants.slice(2)) {
         assert.deepEqual(await backend(`${name}-quick`, programs).run("echo quick", limit), { code: 0, output: "quick" });
         await new Promise((r) => setTimeout(r, 200));
         const left = spawnSync("pgrep", ["-f", pattern], { encoding: "utf8" }).stdout.trim();

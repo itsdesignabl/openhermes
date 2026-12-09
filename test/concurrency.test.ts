@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import { test } from "node:test";
 import { App } from "../src/app.js";
@@ -472,6 +473,49 @@ test("a local model server that never answers is given up on and started afresh 
     local.readyTimeoutMs = 10_000;
     assert.equal(await local.ensureRunning(), local.baseUrl);
     assert.equal(pids().length, 2);
+  });
+});
+
+test("a model server already on the port is used only if it serves the configured model, and stop clears what this process started", { skip: process.platform === "win32" }, async () => {
+  await localModelHome(async ({ home, local, setPort, pids }) => {
+    const servers: http.Server[] = [];
+    /** A server that is not ours, listing the given model ids, on a new port that the settings now name. */
+    const foreign = async (ids: string[], port?: number) => {
+      port ??= await freePort();
+      setPort(port);
+      const server = http.createServer((req, res) => {
+        if (req.url === "/v1/models") res.end(JSON.stringify({ object: "list", data: ids.map((id) => ({ id, object: "model" })) }));
+        else res.end("ok");
+      });
+      servers.push(server);
+      await new Promise<void>((r) => server.listen(port, "127.0.0.1", r));
+      return port;
+    };
+    try {
+      await foreign(["other-model.gguf"]);
+      await assert.rejects(local.ensureRunning(), (err: Error) => /already in use/.test(err.message) && /provider\.base_url/.test(err.message));
+      // llama-server reports the path it was given; an alias without .gguf counts too
+      for (const id of ["/opt/models/tiny.gguf", "tiny"]) {
+        const port = await foreign(["something-else", id]);
+        assert.equal(await local.ensureRunning(), `http://127.0.0.1:${port}/v1`, id);
+      }
+      assert.equal(pids().length, 0, "no server was started beside one already running");
+
+      // a server this process starts is recorded, and the record goes when it is stopped
+      const port = await freePort();
+      setPort(port);
+      await local.ensureRunning();
+      const marker = path.join(home.data, "logs", "llama-server.key");
+      assert.ok(fs.existsSync(marker));
+      local.stop();
+      assert.ok(await gone(pids()));
+      assert.equal(fs.existsSync(marker), false, "the marker is removed when the server is stopped");
+      // so another program later on that port is not taken for it
+      await foreign(["other-model.gguf"], port);
+      await assert.rejects(local.ensureRunning(), /already in use/);
+    } finally {
+      for (const server of servers) server.close();
+    }
   });
 });
 

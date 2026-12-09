@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import type { Home } from "../kernel/home.js";
 import { exec } from "./exec.js";
+import { withGitSafety } from "./git-safety.js";
 import type { Backend, RunResult } from "./types.js";
 
 /** Runs commands directly on this computer, starting in the workspace folder. Not a sandbox. */
@@ -16,7 +17,7 @@ export class LocalBackend implements Backend {
 
   run(command: string, timeoutS: number): Promise<RunResult> {
     fs.mkdirSync(this.home.workspace, { recursive: true });
-    return exec(command, [], { cwd: this.home.workspace, shell: true, timeoutS, env: { ...process.env, OPENHERMES_HOME: this.home.root } });
+    return exec(command, [], { cwd: this.home.workspace, shell: true, timeoutS, env: { ...withGitSafety(process.env), OPENHERMES_HOME: this.home.root } });
   }
 
   async check(): Promise<string | null> {

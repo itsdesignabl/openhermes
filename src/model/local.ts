@@ -36,6 +36,20 @@ async function healthy(port: number): Promise<boolean> {
   }
 }
 
+/** Whether the server on this port lists the model file among its models (by file name, with or without .gguf). */
+async function servesModel(port: number, modelFile: string): Promise<boolean> {
+  const bare = (name: string) => name.split(/[\\/]/).at(-1)!.replace(/\.gguf$/i, "");
+  const want = bare(modelFile);
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/v1/models`, { signal: AbortSignal.timeout(2000) });
+    if (!res.ok) return false;
+    const body = (await res.json()) as { data?: { id?: unknown }[] };
+    return (body.data ?? []).some((m) => typeof m?.id === "string" && bare(m.id) === want);
+  } catch {
+    return false;
+  }
+}
+
 /** A server this process started, with what it was started with. */
 interface Launched {
   proc: ChildProcess;
@@ -91,7 +105,17 @@ export class LocalModel {
     // in vain, or answer with the wrong model: it makes way for one started as they now say.
     if (this.child && this.child.key !== key) await this.retire(this.child);
     if (stops !== this.stops) throw stopped();
-    if (await healthy(cfg.port)) return this.baseUrl;
+    if (await healthy(cfg.port)) {
+      // After a restart this process has no child. A server it started earlier for these same settings
+      // is recorded beside the log and can be used. A server the person runs themselves (or one an earlier
+      // version started, without a marker) is used when it lists the configured model file. Anything else on
+      // the port is not the configured model.
+      const ours = (this.child?.key === key && running(this.child)) || this.markerMatches(key) || (model !== null && (await servesModel(cfg.port, model)));
+      if (ours) return this.baseUrl;
+      throw new Error(
+        `Port ${cfg.port} is already in use by a program that is not the configured model. Stop it, or set local_model.port to a free port. To use a model server that is already running, set provider.base_url to it (for example http://127.0.0.1:${cfg.port}/v1).`,
+      );
+    }
     if (stops !== this.stops) throw stopped();
     const logDir = path.join(this.home.data, "logs");
     let child = this.child;
@@ -127,6 +151,7 @@ export class LocalModel {
       }
       if (await healthy(cfg.port)) {
         if (stops !== this.stops) throw stopped();
+        this.writeMarker(key);
         return this.baseUrl;
       }
       await new Promise((r) => setTimeout(r, 500));
@@ -140,6 +165,7 @@ export class LocalModel {
   /** Stops a server this process started and waits until it is gone, so its port and memory are free. */
   private async retire(child: Launched): Promise<void> {
     if (this.child === child) this.child = undefined;
+    this.removeMarker();
     if (!running(child)) return;
     const gone = new Promise((r) => child.proc.once("exit", r));
     child.proc.kill();
@@ -149,9 +175,35 @@ export class LocalModel {
 
   stop(): void {
     this.stops++;
-    this.child?.proc.kill();
+    if (this.child) {
+      this.child.proc.kill();
+      // Another program later started on this port must not pass for the server this process ran.
+      this.removeMarker();
+    }
     this.child = undefined;
     this.starting = undefined;
+  }
+
+  /** Which settings the server on this port was started for, so a restart does not adopt a different model. */
+  private markerFile(): string {
+    return path.join(this.home.data, "logs", "llama-server.key");
+  }
+
+  private markerMatches(key: string): boolean {
+    try {
+      return fs.readFileSync(this.markerFile(), "utf8") === key;
+    } catch {
+      return false;
+    }
+  }
+
+  private removeMarker(): void {
+    fs.rmSync(this.markerFile(), { force: true });
+  }
+
+  private writeMarker(key: string): void {
+    fs.mkdirSync(path.dirname(this.markerFile()), { recursive: true });
+    fs.writeFileSync(this.markerFile(), key);
   }
 }
 

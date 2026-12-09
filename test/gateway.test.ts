@@ -9,7 +9,7 @@ import { findGateway } from "../src/gateway/client.js";
 import { nextRun, parseCron, parseDuration, withinHours } from "../src/gateway/cron.js";
 import { Gateway } from "../src/gateway/gateway.js";
 import { Pairing } from "../src/gateway/pairing.js";
-import { heartbeatIsEmpty, loadJobs } from "../src/gateway/scheduler.js";
+import { Scheduler, heartbeatIsEmpty, loadJobs } from "../src/gateway/scheduler.js";
 import type { ChatMessage } from "../src/provider/openai.js";
 import { openBackend, RemoteBackend } from "../src/tui/backend.js";
 import { parseNote } from "../src/vault/frontmatter.js";
@@ -591,6 +591,31 @@ test("jobs: run when due, once per slot, deliver to their target; broken notes a
       assert.equal(described.find((j) => j.name === "once")!.next, "done");
     },
   );
+});
+
+test("a one-time job killed while it was marked running runs again after a restart", async () => {
+  await withGateway([], async ({ home }) => {
+    const when = new Date(Date.now() - 60_000);
+    fs.mkdirSync(path.join(home.vault, "Jobs"), { recursive: true });
+    fs.writeFileSync(path.join(home.vault, "Jobs", "reminder.md"), `---\nat: ${when.toISOString()}\ntarget: none\n---\n\nRemind me.\n`);
+    const state = path.join(home.data, "gateway", "schedule.json");
+    fs.mkdirSync(path.dirname(state), { recursive: true });
+    fs.writeFileSync(state, JSON.stringify({ heartbeat: {}, jobs: { "reminder.md": { lastRun: when.getTime(), status: "running", ranFor: when.toISOString() } } }));
+    let runs = 0;
+    const restarted = new Scheduler(
+      home,
+      () => "main",
+      () => ({ every: "0m", target: "none", active_hours: "" }),
+      async () => {
+        runs++;
+        return "delivered";
+      },
+      () => {},
+    );
+    await restarted.tick(new Date());
+    assert.equal(runs, 1, "a leftover running job is due again");
+    assert.equal(restarted.describe(new Date())[0]!.next, "done");
+  });
 });
 
 test("a one-time job given a new time after it ran runs again at that time", async () => {

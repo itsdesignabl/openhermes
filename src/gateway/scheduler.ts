@@ -142,7 +142,8 @@ export class Scheduler {
   /** Whether a one-time job has already run for its current `at` time. */
   private ranForAt(job: Job): boolean {
     const last = this.state.jobs[job.file];
-    if (!last) return false;
+    // "running" is written before the job finishes. A restart in between must run it again, not report it done.
+    if (!last || last.status === "running") return false;
     // state written before `ranFor` was kept: the run counts if it came at or after that time
     return last.ranFor !== undefined ? last.ranFor === job.at!.toISOString() : last.lastRun >= job.at!.getTime();
   }
@@ -154,7 +155,9 @@ export class Scheduler {
       let next: string;
       if (j.schedule) next = nextRun(j.schedule, now)?.toISOString() ?? "done";
       else if (j.every) next = new Date((last?.lastRun ?? this.firstSeen.get(j.file) ?? now.getTime()) + j.every).toISOString();
-      // a one-time job: a failed run is not tried again, and one more than a day late is not run at all
+      // a one-time job: a failed run is not tried again, and one more than a day late is not run at all.
+      // "running" with the job actually in this process is still going; a leftover "running" from a restart is due again.
+      else if (last?.status === "running" && this.running.has(`job:${j.file}`)) next = "running";
       else if (this.ranForAt(j)) next = last!.status === "failed" ? "failed" : "done";
       else next = now.getTime() - j.at!.getTime() >= DAY ? "missed" : j.at!.toISOString();
       return {

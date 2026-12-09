@@ -103,6 +103,18 @@ export function maskSecrets(text: string): { text: string; removed: number[] } {
     if (KEY_BEGIN.test(line) && !KEY_END.test(line)) {
       const end = lines.findIndex((l, j) => j > i && KEY_END.test(l));
       if (end > 0) last = end;
+    } else if (/:\s*[|>][+-]?\s*$/.test(line)) {
+      // `api_key: |` then the secret on the next indented line. The first line matches; the value would not.
+      const indent = /^\s*/.exec(line)![0].length;
+      while (last + 1 < lines.length) {
+        const next = lines[last + 1]!;
+        if (!next.trim()) {
+          last++;
+          continue;
+        }
+        if (/^\s*/.exec(next)![0].length <= indent) break;
+        last++;
+      }
     }
     for (let j = i; j <= last; j++) removed.push(j + 1);
     // The indent, quote and list marker stay, so the placeholder sits where the line was. In frontmatter it

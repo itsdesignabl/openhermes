@@ -48,7 +48,21 @@ export class SshBackend implements Backend {
     const marker = `${EXIT_MARKER}${crypto.randomBytes(6).toString("hex")}_`;
     // Run by sh whatever the login shell on that machine is (fish and csh do not understand `$?`), and
     // exit with the command's own status too, so the code is right even if the marker is cut from long output.
-    const script = `mkdir -p ${shellQuote(this.cfg.workdir)} && cd ${shellQuote(this.cfg.workdir)} && timeout -s KILL ${timeoutS} sh -c ${shellQuote(command)}; st=$?; printf '\\n${marker}%s\\n' "$st" >&2; exit "$st"`;
+    // The time limit stops the command's whole process group, so what it started in the background stops too.
+    // Where `setsid` exists the command runs in a group of its own and a timer kills that group. Not every
+    // `timeout` kills the group (the Rust coreutils on Ubuntu 26.04 stops only the command), so it is used only
+    // where `setsid` is missing, and job control (`set -m`, which macOS's sh has) only where both are. The timer
+    // is in a group of its own too, so stopping it stops its `sleep`; until `setsid` has made a group, the
+    // process itself is stopped instead. The ssh process is still stopped after timeoutS + 20 if this shell is stuck.
+    const cmd = shellQuote(command);
+    const grouped = [
+      `$g sh -c ${cmd} & pid=$!`,
+      `$g sh -c "sleep ${timeoutS}; kill -KILL -$pid 2>/dev/null || kill -KILL $pid" >/dev/null 2>&1 & waiter=$!`,
+      `set +m`,
+      `wait $pid; st=$?`,
+      `kill -TERM -$waiter 2>/dev/null || kill -TERM $waiter 2>/dev/null; wait $waiter 2>/dev/null`,
+    ].join("; ");
+    const script = `mkdir -p ${shellQuote(this.cfg.workdir)} && cd ${shellQuote(this.cfg.workdir)}; st=$?; if [ "$st" -ne 0 ]; then :; elif command -v setsid >/dev/null 2>&1; then g=setsid; ${grouped}; elif command -v timeout >/dev/null 2>&1; then timeout -s KILL ${timeoutS} sh -c ${cmd}; st=$?; else g=; set -m; ${grouped}; fi; printf '\\n${marker}%s\\n' "$st" >&2; exit "$st"`;
     const remote = `sh -c ${shellQuote(script)}`;
     const started = Date.now();
     const raw = await exec(this.cfg.binary, [...this.baseArgs(), remote], { timeoutS: timeoutS + 20 });

@@ -1,0 +1,42 @@
+/**
+ * Git reads programs out of a repository's own config and runs them during ordinary commands such as
+ * `git status`, which is on the starter allowlist. These overrides turn some of them off for commands this
+ * process runs: `core.fsmonitor`, `diff.external` and hooks (pointed at a path with no hooks in it). They are
+ * partial: programs chosen through `.gitattributes` (`diff.<driver>.textconv`, `filter.<driver>.clean`) cannot
+ * be listed, since the driver names are not known in advance. What stops a planted config is that commands
+ * may not write into `.git`; these overrides are defence in depth. A person's own terminal is unchanged.
+ */
+export function gitSafetyOverrides(platform: NodeJS.Platform = process.platform): [key: string, value: string][] {
+  return [
+    ["core.fsmonitor", ""],
+    ["diff.external", ""],
+    // An empty path is not read the same way by every Git version; a path with no hooks in it is.
+    ["core.hooksPath", platform === "win32" ? "NUL" : "/dev/null"],
+  ];
+}
+
+/**
+ * The environment with the overrides added after the `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n` it already has
+ * (devcontainers and CI pass proxy and CA settings this way), which are kept. A count that is not a number
+ * is treated as 0.
+ */
+export function withGitSafety(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {
+  const raw = env.GIT_CONFIG_COUNT?.trim() ?? "";
+  const count = /^\d+$/.test(raw) ? Number(raw) : 0;
+  const out: NodeJS.ProcessEnv = { ...env };
+  const overrides = gitSafetyOverrides(platform);
+  overrides.forEach(([key, value], i) => {
+    out[`GIT_CONFIG_KEY_${count + i}`] = key;
+    out[`GIT_CONFIG_VALUE_${count + i}`] = value;
+  });
+  out.GIT_CONFIG_COUNT = String(count + overrides.length);
+  return out;
+}
+
+/**
+ * `-e` pairs for `docker exec`, so the same overrides apply inside the sandbox. The container does not
+ * inherit this process's environment, so they start at index 0, and its paths are Linux ones.
+ */
+export function gitSafetyDockerArgs(): string[] {
+  return Object.entries(withGitSafety({}, "linux")).flatMap(([key, value]) => ["-e", `${key}=${value}`]);
+}

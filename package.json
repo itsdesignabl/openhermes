@@ -1,6 +1,6 @@
 {
   "name": "openhermes",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Self-hosted personal agent: OpenClaw's reach, Hermes' learning, one folder, your vault.",
   "license": "MIT",
   "type": "module",

@@ -100,8 +100,10 @@ test("what counts as executable, as a secret, and as a skill name", () => {
   ];
   for (const s of notRunnable) assert.ok(!hasExecutableSteps(s), s);
 
-  for (const s of ["my password is hunter2", "API key: abc123", "token=xyz", "sk-abcdefghijklmnopqrstuv", "-----BEGIN RSA PRIVATE KEY-----", "-----BEGIN PGP PRIVATE KEY BLOCK-----", "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "AUTH_TOKEN=abc", "github_pat_11AAAAAAA0bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]) assert.ok(looksLikeSecret(s), s);
-  for (const s of ["Prefers short passwords explained in talks", "Keeps the house key under the mat", "Uses token-based pricing"]) assert.ok(!looksLikeSecret(s), s);
+  for (const s of ["my password is hunter2", "API key: abc123", "token=xyz", "sk-abcdefghijklmnopqrstuv", "-----BEGIN RSA PRIVATE KEY-----", "-----BEGIN PGP PRIVATE KEY BLOCK-----", "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "AUTH_TOKEN=abc12345xyz", "DB_PASSWORD: 'correct-horse'", "export SLACK_TOKEN=xoxb-1", "DB_PASSWORD: |", "github_pat_11AAAAAAA0bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]) assert.ok(looksLikeSecret(s), s);
+  // A name that only contains a sensitive word, or a short value, is an ordinary note. ("AUTH_TOKEN=abc", once
+  // listed above, has a 3-character value, which is too short to be a real token, so it no longer counts.)
+  for (const s of ["Prefers short passwords explained in talks", "Keeps the house key under the mat", "Uses token-based pricing", "max_tokens: 4096", "password_policy: 12 chars", "secret_santa: Bob", "Tokens: 12 per minute", "AUTH_TOKEN=abc"]) assert.ok(!looksLikeSecret(s), s);
   const wrapped = maskSecrets("api_key: |\n  line-one-secret\n  line-two-secret\nnext: kept\n");
   assert.ok(!wrapped.text.includes("line-one-secret"));
   assert.ok(!wrapped.text.includes("line-two-secret"));

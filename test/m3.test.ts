@@ -650,6 +650,57 @@ test("ssh backend: a command that exits 255 is told apart from ssh failing to co
   }
 });
 
+test("ssh backend: the time limit stops what the command started, with or without `timeout`, and leaves no timer behind", { skip: process.platform === "win32" ? "the stand-in for ssh is a POSIX shell script" : false }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "oh-ssh-limit-"));
+  const which = (name: string) => spawnSync("sh", ["-c", `command -v ${name}`], { encoding: "utf8" }).stdout.trim();
+  try {
+    /** An ssh stand-in that runs the remote string with sh, finding programs only in a folder of the given ones. */
+    const backend = (name: string, programs: Record<string, string>) => {
+      const bin = path.join(dir, `${name}-bin`);
+      fs.mkdirSync(bin);
+      for (const [as, target] of Object.entries(programs)) if (target) fs.symlinkSync(target, path.join(bin, as));
+      const binary = path.join(dir, `${name}-ssh.sh`);
+      fs.writeFileSync(binary, `#!/bin/sh\nfor last; do :; done\nPATH=${shellQuote(bin)} exec ${shellQuote(programs.sh!)} -c "$last"\n`, { mode: 0o755 });
+      return new SshBackend(() => ConfigSchema.parse({ backend: { type: "ssh", ssh: { binary, host: "build.example", workdir: path.join(dir, `${name}-work`) } } }));
+    };
+    const base = { sh: which("sh"), mkdir: which("mkdir"), sleep: which("sleep"), touch: which("touch") };
+    const variants: [string, Record<string, string>][] = [
+      ["timeout", { ...base, timeout: which("timeout") }],
+      ["setsid", { ...base, setsid: which("setsid") }],
+      // macOS: no `timeout` or `setsid`, and /bin/sh is bash, whose `set -m` works without a terminal
+      ["job-control", { ...base, sh: which("bash") }],
+    ];
+    await Promise.all(
+      variants.map(async ([name, programs]) => {
+        if (Object.values(programs).some((p) => !p)) return; // a program this machine lacks
+        const ssh = backend(name, programs);
+        const proof = path.join(dir, `${name}-survived`);
+        // a background child writes a file two seconds in, after the one-second limit
+        const killed = await ssh.run(`sh -c 'sleep 2; touch ${proof}' & wait`, 1);
+        assert.equal(killed.code, null, `${name}: ${killed.output}`);
+        assert.match(killed.output, /\[stopped: exceeded 1s\]$/);
+        assert.deepEqual(await ssh.run("echo ran; exit 3", 30), { code: 3, output: "ran" }, name);
+        await new Promise((r) => setTimeout(r, 2500));
+        assert.equal(fs.existsSync(proof), false, `${name}: the command's background child kept running`);
+      }),
+    );
+    // a quick command leaves no timer: its `sleep` is stopped with it
+    if (which("pgrep") && which("setsid") && which("bash")) {
+      const limit = 4000 + (process.pid % 900);
+      const pattern = `sleep ${limit}`;
+      for (const [name, programs] of variants.slice(1)) {
+        assert.deepEqual(await backend(`${name}-quick`, programs).run("echo quick", limit), { code: 0, output: "quick" });
+        await new Promise((r) => setTimeout(r, 200));
+        const left = spawnSync("pgrep", ["-f", pattern], { encoding: "utf8" }).stdout.trim();
+        if (left) spawnSync("pkill", ["-f", pattern]);
+        assert.equal(left, "", `${name}: the timer's sleep is still running`);
+      }
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("a time limit stops the command and anything it started", { skip: process.platform === "win32" ? "uses a POSIX shell" : false }, async () => {
   const base = path.join(os.tmpdir(), `oh-timeout-${process.pid}-${Date.now()}`);
   const pidFile = `${base}.pid`;

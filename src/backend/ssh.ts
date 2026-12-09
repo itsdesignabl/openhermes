@@ -48,9 +48,22 @@ export class SshBackend implements Backend {
     const marker = `${EXIT_MARKER}${crypto.randomBytes(6).toString("hex")}_`;
     // Run by sh whatever the login shell on that machine is (fish and csh do not understand `$?`), and
     // exit with the command's own status too, so the code is right even if the marker is cut from long output.
-    // A shell limit, not GNU `timeout`: macOS and other machines do not have that program, and the command
-    // would otherwise never start. The ssh process is still stopped after timeoutS + 20 if this shell is stuck.
-    const script = `mkdir -p ${shellQuote(this.cfg.workdir)} && cd ${shellQuote(this.cfg.workdir)} && sh -c ${shellQuote(command)} & pid=$!; ( sleep ${timeoutS}; kill -KILL $pid 2>/dev/null ) >/dev/null 2>&1 & waiter=$!; wait $pid; st=$?; kill $waiter 2>/dev/null; wait $waiter 2>/dev/null; printf '\\n${marker}%s\\n' "$st" >&2; exit "$st"`;
+    // The time limit stops the command's whole process group, so what it started in the background stops too.
+    // `timeout` does that where it exists. macOS and some other machines lack it (the command would otherwise
+    // never start), so there the command runs in a group of its own (`setsid`, or job control with `set -m`)
+    // and a timer kills that group. The timer is in a group of its own too, so stopping it stops its `sleep`;
+    // until `setsid` has made that group, its own pid is stopped instead. The ssh process is still stopped
+    // after timeoutS + 20 if this shell is stuck.
+    const cmd = shellQuote(command);
+    const fallback = [
+      `if command -v setsid >/dev/null 2>&1; then g=setsid; else g=; set -m; fi`,
+      `$g sh -c ${cmd} & pid=$!`,
+      `$g sh -c "sleep ${timeoutS}; kill -KILL -$pid" >/dev/null 2>&1 & waiter=$!`,
+      `set +m`,
+      `wait $pid; st=$?`,
+      `kill -TERM -$waiter 2>/dev/null || kill -TERM $waiter 2>/dev/null; wait $waiter 2>/dev/null`,
+    ].join("; ");
+    const script = `mkdir -p ${shellQuote(this.cfg.workdir)} && cd ${shellQuote(this.cfg.workdir)}; st=$?; if [ "$st" -ne 0 ]; then :; elif command -v timeout >/dev/null 2>&1; then timeout -s KILL ${timeoutS} sh -c ${cmd}; st=$?; else ${fallback}; fi; printf '\\n${marker}%s\\n' "$st" >&2; exit "$st"`;
     const remote = `sh -c ${shellQuote(script)}`;
     const started = Date.now();
     const raw = await exec(this.cfg.binary, [...this.baseArgs(), remote], { timeoutS: timeoutS + 20 });

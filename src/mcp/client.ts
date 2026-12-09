@@ -21,7 +21,7 @@ export interface McpTool {
 }
 
 const PROTOCOL = "2025-06-18";
-const CLIENT = { name: "openhermes", version: "0.1.2" };
+const CLIENT = { name: "openhermes", version: "0.1.3" };
 
 interface Transport {
   request(method: string, params: unknown, timeoutS: number): Promise<any>;

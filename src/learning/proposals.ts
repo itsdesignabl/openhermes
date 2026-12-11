@@ -84,11 +84,12 @@ export function hasExecutableSteps(body: string): boolean {
 export function looksLikeSecret(text: string): boolean {
   return (
     /\b(pass(word|phrase)?|api[ _-]?key|secret|token|pin)\b\s*(is|=|:)\s*\S+/i.test(text) ||
-    // A name such as AWS_SECRET_ACCESS_KEY or AUTH_TOKEN has no word boundary around the word. The name must
-    // end in it (max_tokens, password_policy and secret_santa are ordinary notes), and the value must look
-    // like a credential: 8 or more characters with no space, a known key prefix, or a YAML block (`KEY: |`)
-    // whose value is on the next lines.
-    /(?:^|[\s"'`])[A-Za-z0-9_.-]*(?:secret|password|passphrase|token|api[_-]?key|access[_-]?key|private[_-]?key)s?["'`]?\s*[:=]\s*["'`]?(?:[^\s"'`]{8,}|(?:sk|pk|ghp|gho|github_pat|xox[abp])[-_]\S|[|>][+-]?\s*$)/im.test(text) ||
+    // A name such as AWS_SECRET_ACCESS_KEY, AUTH_TOKEN or SECRET_KEY has no word boundary around the word.
+    // The sensitive word ends the name, or is followed by a piece of a credential name (`_key`, `_base`,
+    // `_prod`, `_production`, `_live`). max_tokens, password_policy and secret_santa stay ordinary notes.
+    // The value must look like a credential: 8 or more characters with no space, a known key prefix, or a
+    // YAML block (`KEY: |`) whose value is on the next lines.
+    /(?:^|[\s"'`])[A-Za-z0-9_.-]*(?:secret|password|passphrase|token|api[_-]?key|access[_-]?key|private[_-]?key)s?(?:[_-](?:key|base|prod|production|live))*["'`]?\s*[:=]\s*["'`]?(?:[^\s"'`]{8,}|(?:sk|pk|ghp|gho|github_pat|xox[abp])[-_]\S|[|>][+-]?\s*$)/im.test(text) ||
     /\b(sk|pk|ghp|gho|github_pat|xox[abp])[-_][A-Za-z0-9_-]{16,}/.test(text) ||
     /-----BEGIN [A-Z ]*PRIVATE KEY( BLOCK)?-----/.test(text)
   );

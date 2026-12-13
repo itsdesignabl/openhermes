@@ -25,16 +25,26 @@ export function readApproval(reply: string, canAlways: boolean): Approval {
   return r === "y" || r === "yes";
 }
 
+/** A refusal after a yes-word, so "ok, don't" and "y no" are not approvals. */
+const CHAT_REFUSAL = /\b(no|nah|deny|decline|stop|don['’]?t|do not)\b/;
+
 /**
  * A chat reply to an approval question. `null` means it was not an answer, so the question stays open.
  * "always" counts only on its own: "always no" is a refusal someone is still typing, not a permanent
- * allow. "allow me a minute" is not a yes; "yes please" is.
+ * allow. "allow me a minute" is not a yes; "yes please" is. A yes-word followed by a refusal ("y no",
+ * "ok, don't") is a no, the same as a typed answer: the command must not run.
  */
 export function readChatApproval(reply: string, canAlways: boolean): Approval | null {
   const answer = reply.trim().toLowerCase();
   if (canAlways && answer === "always") return "always";
-  if (/^(y|yes|ok)\b/.test(answer) || answer === "allow" || answer === "approve") return true;
   if (/^(n|no|deny|decline|stop)\b/.test(answer)) return false;
+  const yes = /^(y|yes|ok)\b/.exec(answer);
+  if (yes) {
+    const rest = answer.slice(yes[0].length).replace(/^[\s,.:;-]+/, "");
+    if (CHAT_REFUSAL.test(rest)) return false;
+    return true;
+  }
+  if (answer === "allow" || answer === "approve") return true;
   return null;
 }
 

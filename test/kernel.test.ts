@@ -148,8 +148,21 @@ test("policy: a typed answer means always only when it is exactly a or always", 
   assert.equal(readChatApproval("always no", true), null);
   assert.equal(readChatApproval("always", true), "always");
   assert.equal(readChatApproval("yes please", true), true);
+  assert.equal(readChatApproval("yes, please", true), true);
+  assert.equal(readChatApproval("ok", true), true);
+  assert.equal(readChatApproval("ok.", true), true);
   assert.equal(readChatApproval("allow me a minute", true), null);
+  assert.equal(readChatApproval("okay", true), null);
   assert.equal(readChatApproval("no", true), false);
+  // A leading yes-word must not approve a refusal. The typed answer already treats "y no" as no.
+  assert.equal(readChatApproval("y no", true), false);
+  assert.equal(readChatApproval("ok no", true), false);
+  assert.equal(readChatApproval("ok, no", true), false);
+  assert.equal(readChatApproval("ok, don't", true), false);
+  assert.equal(readChatApproval("ok don’t", true), false);
+  assert.equal(readChatApproval("yes, no", true), false);
+  assert.equal(readChatApproval("yes stop", true), false);
+  assert.equal(readChatApproval("ok do not run that", true), false);
 });
 
 test("bus: handlers run in order and one failure does not stop the rest", async () => {

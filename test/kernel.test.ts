@@ -163,6 +163,18 @@ test("policy: a typed answer means always only when it is exactly a or always", 
   assert.equal(readChatApproval("yes, no", true), false);
   assert.equal(readChatApproval("yes stop", true), false);
   assert.equal(readChatApproval("ok do not run that", true), false);
+  assert.equal(readChatApproval("y n", true), false);
+  assert.equal(readChatApproval("ok nope", true), false);
+  assert.equal(readChatApproval("ok cancel", true), false);
+  assert.equal(readChatApproval("yes, not that one", true), false);
+  // Anything else after a yes-word is not an answer, so the question is asked again instead of running.
+  assert.equal(readChatApproval("ok wait", true), null);
+  assert.equal(readChatApproval("ok hold on", true), null);
+  assert.equal(readChatApproval("ok never mind", true), null);
+  assert.equal(readChatApproval("y/n", true), false);
+  assert.equal(readChatApproval("yes, go ahead", true), true);
+  assert.equal(readChatApproval("ok do it!", true), true);
+  assert.equal(readChatApproval("yes!", true), true);
 });
 
 test("bus: handlers run in order and one failure does not stop the rest", async () => {

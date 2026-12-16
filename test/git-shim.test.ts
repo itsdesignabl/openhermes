@@ -4,14 +4,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { GIT_WRAPPER_SH, posixGitCommandPrefix, rewriteGitArgs } from "../src/backend/git-shim.js";
+import { GIT_WRAPPER_SH, posixGitCommandPrefix, posixWithGitWrapper, refusedGitArg, rewriteGitArgs, withPathFirst } from "../src/backend/git-shim.js";
 import { LocalBackend } from "../src/backend/local.js";
 import { tempHome } from "./helpers.js";
 
 const posix = process.platform !== "win32";
 
-/** What the POSIX wrapper executes, one argument per line, using a stand-in for git. */
-function wrappedArgs(args: string[]): string[] {
+/** What the POSIX wrapper executes, one argument per line, using a stand-in for git; null if it refused. */
+function wrappedArgs(args: string[]): string[] | null {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "oh-git-shim-"));
   const real = path.join(dir, "real");
   const shim = path.join(dir, "shim");
@@ -25,6 +25,10 @@ function wrappedArgs(args: string[]): string[] {
     env: { PATH: `${shim}${path.delimiter}${real}${path.delimiter}/usr/bin${path.delimiter}/bin` },
   });
   fs.rmSync(dir, { recursive: true, force: true });
+  if (result.status === 2 && /is not allowed here/.test(result.stderr)) {
+    assert.equal(result.stdout, "", "a refused command did not reach git");
+    return null;
+  }
   assert.equal(result.status, 0, result.stderr);
   return result.stdout === "" ? [] : result.stdout.split("\0").slice(0, -1);
 }
@@ -48,12 +52,25 @@ test("diff commands are told not to run a repository program, and other commands
     ["-p", "log", "-1"],
     ["format-patch", "-1"],
     ["range-diff", "A", "B"],
+    // A later option would undo the added ones, so these are refused...
+    ["log", "-p", "-1", "--textconv"],
+    ["diff", "--ext-diff"],
+    ["--no-pager", "show", "--textco", "HEAD"],
+    ["diff", "--ext-d"],
+    // ...but not as path names, nor options that only start the same way
+    ["log", "-p", "--", "--textconv"],
+    ["diff", "--end-of-options", "--ext-diff"],
+    ["diff", "--text", "--extended-regexp"],
+    ["status", "--textconv"],
   ];
   for (const args of cases) {
-    assert.deepEqual(wrappedArgs(args), rewriteGitArgs(args), args.join(" "));
+    assert.deepEqual(wrappedArgs(args), refusedGitArg(args) ? null : rewriteGitArgs(args), args.join(" "));
   }
   assert.deepEqual(rewriteGitArgs(["log", "-p"]), ["log", "--no-textconv", "--no-ext-diff", "-p"]);
   assert.deepEqual(rewriteGitArgs(["status"]), ["status"]);
+  assert.equal(refusedGitArg(["log", "-p", "--textconv"]), "--textconv");
+  assert.equal(refusedGitArg(["diff", "--", "--ext-diff"]), null);
+  assert.equal(refusedGitArg(["status", "--ext-diff"]), null);
 });
 
 test("the command prefix installs a wrapper that the rest of the script uses", { skip: posix ? false : "the prefix is a POSIX shell script" }, () => {
@@ -121,7 +138,54 @@ test("git log does not run a textconv from the repository, and git diff still sh
     assert.equal(fs.existsSync(proof), false, "git diff ran the repository textconv");
     assert.match(diff.output, /\+dirty/);
     assert.doesNotMatch(diff.output, /external diff died/);
+
+    // The allowlist matches the start of a command, so a later option must not turn the program back on.
+    for (const command of ["git log -p -1 --textconv", "git diff --ext-diff", "git diff --textconv -- file.txt"]) {
+      const refused = await backend.run(command, 30);
+      assert.equal(refused.code, 2, `${command}: ${refused.output}`);
+      assert.match(refused.output, /is not allowed here/);
+      assert.equal(fs.existsSync(proof), false, `${command} ran the repository program`);
+    }
   } finally {
     cleanup();
+  }
+});
+
+test("the search path is set under the name Windows uses, keeping what was on it", () => {
+  // Windows spells it Path; a copied environment is a plain object, so env.PATH there is undefined
+  const win = withPathFirst({ Path: "C:\\Windows;C:\\Git\\cmd", OTHER: "x" }, "C:\\oh\\bin", "win32");
+  assert.deepEqual(win, { Path: "C:\\oh\\bin;C:\\Windows;C:\\Git\\cmd", OTHER: "x" });
+  // two spellings become one
+  const both = withPathFirst({ Path: "C:\\a", PATH: "C:\\b" }, "C:\\oh", "win32");
+  assert.equal(Object.keys(both).filter((k) => k.toUpperCase() === "PATH").length, 1);
+  assert.match(Object.values(both)[0] ?? "", /^C:\\oh;C:\\(a|b)$/);
+  // already first (in any letter case on Windows): unchanged
+  assert.deepEqual(withPathFirst({ Path: "c:\\OH;C:\\a" }, "C:\\oh", "win32"), { Path: "c:\\OH;C:\\a" });
+  assert.deepEqual(withPathFirst({ PATH: "/usr/bin" }, "/oh", "linux"), { PATH: "/oh:/usr/bin" });
+  assert.deepEqual(withPathFirst({}, "/oh", "linux"), { PATH: "/oh" });
+});
+
+test("the Docker and SSH wrapper folder is removed afterwards, and a folder someone else made is not used", { skip: posix ? false : "the prefix is a POSIX shell script" }, () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "oh-git-tmp-"));
+  try {
+    // The command's own exit status comes back, and an `exit` in it does not skip the removal.
+    const run = spawnSync("sh", ["-c", posixWithGitWrapper("echo ran; exit 3")], { encoding: "utf8", env: { PATH: process.env.PATH, TMPDIR: tmp } });
+    assert.equal(run.status, 3, run.stderr);
+    assert.equal(run.stdout.trim(), "ran");
+    assert.deepEqual(fs.readdirSync(tmp), [], "the wrapper's folder was left behind");
+
+    // Without mktemp the folder name is predictable, so one that already exists is refused, not used.
+    const bin = path.join(tmp, "bin");
+    fs.mkdirSync(bin);
+    for (const name of ["sh", "mkdir"]) {
+      const target = spawnSync("sh", ["-c", `command -v ${name}`], { encoding: "utf8" }).stdout.trim();
+      fs.symlinkSync(target, path.join(bin, name));
+    }
+    const planted = `mkdir "$TMPDIR/oh-git-$$"; ${posixGitCommandPrefix()}echo reached`;
+    const refused = spawnSync(path.join(bin, "sh"), ["-c", planted], { encoding: "utf8", env: { PATH: bin, TMPDIR: tmp } });
+    assert.equal(refused.status, 126, refused.stderr);
+    assert.doesNotMatch(refused.stdout, /reached/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

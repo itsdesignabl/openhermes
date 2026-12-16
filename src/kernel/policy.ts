@@ -25,16 +25,32 @@ export function readApproval(reply: string, canAlways: boolean): Approval {
   return r === "y" || r === "yes";
 }
 
+/** A refusal after a yes-word, so "ok, don't" and "y no" are not approvals. */
+const CHAT_REFUSAL = /\b(n|no|nope|nah|deny|decline|stop|cancel|don['’]?t|do not|not)\b/;
+
+/** What may follow a yes-word and still approve: "yes please", "ok, go ahead", "y do it!". */
+const CHAT_AFFIRMATIVE = /^(?:(?:please|pls|sure|go|go ahead|go for it|do it|run it|proceed|approved?|thanks|thank you)[\s,.!]*)+$/;
+
 /**
  * A chat reply to an approval question. `null` means it was not an answer, so the question stays open.
  * "always" counts only on its own: "always no" is a refusal someone is still typing, not a permanent
- * allow. "allow me a minute" is not a yes; "yes please" is.
+ * allow. "allow me a minute" is not a yes; "yes please" is. A yes-word followed by a refusal ("y no",
+ * "ok, don't") is a no, the same as a typed answer: the command must not run. A yes-word followed by
+ * anything else that is not plainly affirmative ("ok wait", "ok hold on") is not an answer, so the
+ * question is asked again rather than the command run.
  */
 export function readChatApproval(reply: string, canAlways: boolean): Approval | null {
   const answer = reply.trim().toLowerCase();
   if (canAlways && answer === "always") return "always";
-  if (/^(y|yes|ok)\b/.test(answer) || answer === "allow" || answer === "approve") return true;
   if (/^(n|no|deny|decline|stop)\b/.test(answer)) return false;
+  const yes = /^(y|yes|ok)\b/.exec(answer);
+  if (yes) {
+    const rest = answer.slice(yes[0].length).replace(/^[\s,.:;!-]+/, "");
+    if (CHAT_REFUSAL.test(rest)) return false;
+    if (rest === "" || CHAT_AFFIRMATIVE.test(rest)) return true;
+    return null;
+  }
+  if (answer === "allow" || answer === "approve") return true;
   return null;
 }
 

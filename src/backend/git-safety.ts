@@ -1,10 +1,13 @@
 /**
  * Git reads programs out of a repository's own config and runs them during ordinary commands such as
  * `git status`, which is on the starter allowlist. These overrides turn some of them off for commands this
- * process runs: `core.fsmonitor`, `diff.external` and hooks (pointed at a path with no hooks in it). They are
- * partial: programs chosen through `.gitattributes` (`diff.<driver>.textconv`, `filter.<driver>.clean`) cannot
- * be listed, since the driver names are not known in advance. What stops a planted config is that commands
- * may not write into `.git`; these overrides are defence in depth. A person's own terminal is unchanged.
+ * process runs: `core.fsmonitor`, `diff.external` and hooks (pointed at a path with no hooks in it).
+ * The wrapper in git-shim.ts adds `--no-textconv` and `--no-ext-diff` to diff commands, which turns off
+ * `diff.<driver>.textconv` and `diff.<driver>.command`. That still leaves filters: `filter.<driver>.clean`
+ * runs during `git status` and `git diff` too, and cannot be turned off without breaking Git LFS and
+ * similar filters a person sets up in their own config. What stops a planted repository config is that
+ * commands may not write into `.git` (a clone does not copy one); all of this is defence in depth.
+ * A person's own terminal is unchanged.
  */
 export function gitSafetyOverrides(platform: NodeJS.Platform = process.platform): [key: string, value: string][] {
   return [

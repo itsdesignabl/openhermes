@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import type { Config } from "../kernel/config.js";
 import { exec } from "./exec.js";
+import { POSIX_GIT_CLEANUP, posixGitCommandPrefix } from "./git-shim.js";
 import { hitTimeLimit, type Backend, type RunResult } from "./types.js";
 
 /** Quote a string for a POSIX shell. */
@@ -62,7 +63,7 @@ export class SshBackend implements Backend {
       `wait $pid; st=$?`,
       `kill -TERM -$waiter 2>/dev/null || kill -TERM $waiter 2>/dev/null; wait $waiter 2>/dev/null`,
     ].join("; ");
-    const script = `mkdir -p ${shellQuote(this.cfg.workdir)} && cd ${shellQuote(this.cfg.workdir)}; st=$?; if [ "$st" -ne 0 ]; then :; elif command -v setsid >/dev/null 2>&1; then g=setsid; ${grouped}; elif command -v timeout >/dev/null 2>&1; then timeout -s KILL ${timeoutS} sh -c ${cmd}; st=$?; else g=; set -m; ${grouped}; fi; printf '\\n${marker}%s\\n' "$st" >&2; exit "$st"`;
+    const script = `${posixGitCommandPrefix()}mkdir -p ${shellQuote(this.cfg.workdir)} && cd ${shellQuote(this.cfg.workdir)}; st=$?; if [ "$st" -ne 0 ]; then :; elif command -v setsid >/dev/null 2>&1; then g=setsid; ${grouped}; elif command -v timeout >/dev/null 2>&1; then timeout -s KILL ${timeoutS} sh -c ${cmd}; st=$?; else g=; set -m; ${grouped}; fi; ${POSIX_GIT_CLEANUP}; printf '\\n${marker}%s\\n' "$st" >&2; exit "$st"`;
     const remote = `sh -c ${shellQuote(script)}`;
     const started = Date.now();
     const raw = await exec(this.cfg.binary, [...this.baseArgs(), remote], { timeoutS: timeoutS + 20 });

@@ -57,11 +57,18 @@ test("diff commands are told not to run a repository program, and other commands
     ["diff", "--ext-diff"],
     ["--no-pager", "show", "--textco", "HEAD"],
     ["diff", "--ext-d"],
+    // --output writes a file, so a diff command cannot plant .git/config or overwrite a work tree file
+    ["log", "-1", "--output=.git/config"],
+    ["diff", "--output", "file.txt"],
+    ["log", "-1", "--output", "history.txt"],
     // ...but not as path names, nor options that only start the same way
     ["log", "-p", "--", "--textconv"],
+    ["log", "-p", "--", "--output=file.txt"],
     ["diff", "--end-of-options", "--ext-diff"],
     ["diff", "--text", "--extended-regexp"],
+    ["diff", "--output-indicator-new", "+"],
     ["status", "--textconv"],
+    ["status", "--output=file.txt"],
   ];
   for (const args of cases) {
     assert.deepEqual(wrappedArgs(args), refusedGitArg(args) ? null : rewriteGitArgs(args), args.join(" "));
@@ -71,6 +78,10 @@ test("diff commands are told not to run a repository program, and other commands
   assert.equal(refusedGitArg(["log", "-p", "--textconv"]), "--textconv");
   assert.equal(refusedGitArg(["diff", "--", "--ext-diff"]), null);
   assert.equal(refusedGitArg(["status", "--ext-diff"]), null);
+  assert.equal(refusedGitArg(["log", "-1", "--output=.git/config"]), "--output=.git/config");
+  assert.equal(refusedGitArg(["diff", "--output", "file.txt"]), "--output");
+  assert.equal(refusedGitArg(["log", "--", "--output=file.txt"]), null);
+  assert.equal(refusedGitArg(["diff", "--output-indicator-new=+"]), null);
 });
 
 test("the command prefix installs a wrapper that the rest of the script uses", { skip: posix ? false : "the prefix is a POSIX shell script" }, () => {
@@ -146,6 +157,12 @@ test("git log does not run a textconv from the repository, and git diff still sh
       assert.match(refused.output, /is not allowed here/);
       assert.equal(fs.existsSync(proof), false, `${command} ran the repository program`);
     }
+    const planted = path.join(repo, ".git", "config");
+    const before = fs.readFileSync(planted, "utf8");
+    const wrote = await backend.run("git log -1 --format=pwned --output=.git/config", 30);
+    assert.equal(wrote.code, 2, wrote.output);
+    assert.match(wrote.output, /writes a file/);
+    assert.equal(fs.readFileSync(planted, "utf8"), before, "git log --output rewrote the repository config");
   } finally {
     cleanup();
   }

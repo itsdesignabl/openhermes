@@ -8,6 +8,8 @@ import type { Home } from "../kernel/home.js";
  * Commands that turn a diff driver from the repository into a program (`diff.<name>.textconv`,
  * `diff.external`). `git log` and `git diff` are on the starter allowlist, so that program would
  * run with no approval. `--no-textconv` and `--no-ext-diff` keep Git's own diff.
+ * `--no-index` is refused separately: it makes `git diff` print any two files, including ones
+ * outside the workspace, and the allowlist matches every `git diff …` command.
  */
 const DIFF_COMMANDS = new Set(["diff", "log", "show", "format-patch", "range-diff"]);
 
@@ -64,11 +66,18 @@ const REFUSED = new Set(["--textc", "--textco", "--textcon", "--textconv", "--ex
 /**
  * The option that makes the wrapper refuse a command, or null. Only options count: after `--` or
  * `--end-of-options` the same words are path names.
+ * `--no-index` is refused anywhere before `--`. An earlier option can take `--end-of-options` as
+ * its value, and Git then still reads `--no-index` as an option.
  */
 export function refusedGitArg(args: readonly string[]): string | null {
   const i = diffCommandIndex(args);
   if (i < 0) return null;
-  for (const a of args.slice(i + 1)) {
+  const rest = args.slice(i + 1);
+  for (const a of rest) {
+    if (a === "--") break;
+    if (a === "--no-index") return a;
+  }
+  for (const a of rest) {
     if (a === "--" || a === "--end-of-options") return null;
     if (REFUSED.has(a)) return a;
   }
@@ -159,9 +168,19 @@ while [ $# -gt 0 ]; do
     diff|log|show|format-patch|range-diff)
       # A later --textconv or --ext-diff would undo the flags added here, so those are refused
       # (with the longer abbreviations a newer Git might accept). After -- they are path names.
+      # --no-index is refused anywhere before --: it reads files that are not part of the repository
+      # diff, and an earlier option can swallow --end-of-options so Git still treats it as an option.
       rest=
       options=1
+      paths=
       for x in "$@"; do
+        if [ -z "$paths" ] && [ "$x" = "--" ]; then
+          paths=1
+        fi
+        if [ -z "$paths" ] && [ "$x" = "--no-index" ]; then
+          echo "git: --no-index is not allowed here, since it reads files outside the repository diff" >&2
+          exit 2
+        fi
         if [ -n "$options" ]; then
           case $x in
             --|--end-of-options)
@@ -300,7 +319,10 @@ function findRealGit(): string | null {
 export function runGitShim(argv: readonly string[] = process.argv.slice(2)): void {
   const refused = refusedGitArg(argv);
   if (refused) {
-    process.stderr.write(`git: ${refused} is not allowed here, since it runs a program named in the repository's config\n`);
+    const why = refused === "--no-index"
+      ? "it reads files outside the repository diff"
+      : "it runs a program named in the repository's config";
+    process.stderr.write(`git: ${refused} is not allowed here, since ${why}\n`);
     process.exit(2);
   }
   const real = findRealGit();

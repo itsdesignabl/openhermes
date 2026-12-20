@@ -62,6 +62,13 @@ test("diff commands are told not to run a repository program, and other commands
     ["diff", "--end-of-options", "--ext-diff"],
     ["diff", "--text", "--extended-regexp"],
     ["status", "--textconv"],
+    // --no-index turns git diff into a read of any two files, including ones outside the repository
+    ["diff", "--no-index", "a", "b"],
+    ["diff", "--stat", "--no-index", "a", "/dev/null"],
+    ["--no-pager", "diff", "--no-index", "a", "b"],
+    ["diff", "--src-prefix", "--end-of-options", "--no-index", "a", "b"],
+    ["diff", "--", "--no-index"],
+    ["status", "--no-index"],
   ];
   for (const args of cases) {
     assert.deepEqual(wrappedArgs(args), refusedGitArg(args) ? null : rewriteGitArgs(args), args.join(" "));
@@ -71,6 +78,8 @@ test("diff commands are told not to run a repository program, and other commands
   assert.equal(refusedGitArg(["log", "-p", "--textconv"]), "--textconv");
   assert.equal(refusedGitArg(["diff", "--", "--ext-diff"]), null);
   assert.equal(refusedGitArg(["status", "--ext-diff"]), null);
+  assert.equal(refusedGitArg(["diff", "--no-index", "secret", "/dev/null"]), "--no-index");
+  assert.equal(refusedGitArg(["diff", "--", "--no-index"]), null);
 });
 
 test("the command prefix installs a wrapper that the rest of the script uses", { skip: posix ? false : "the prefix is a POSIX shell script" }, () => {
@@ -146,6 +155,31 @@ test("git log does not run a textconv from the repository, and git diff still sh
       assert.match(refused.output, /is not allowed here/);
       assert.equal(fs.existsSync(proof), false, `${command} ran the repository program`);
     }
+  } finally {
+    cleanup();
+  }
+});
+
+test("git diff --no-index does not print a file outside the workspace", { skip: posix ? false : "uses a POSIX shell" }, async () => {
+  const { home, outside, cleanup } = tempHome();
+  try {
+    const secret = path.join(outside, "id_rsa");
+    fs.writeFileSync(secret, "BEGIN OPENSSH PRIVATE KEY\nleaked-host-secret\n");
+    const backend = new LocalBackend(home);
+    const leaked = await backend.run(`git diff --no-index ${secret} /dev/null`, 30);
+    assert.equal(leaked.code, 2, leaked.output);
+    assert.match(leaked.output, /is not allowed here/);
+    assert.doesNotMatch(leaked.output, /leaked-host-secret/);
+
+    const swallowed = await backend.run(`git diff --src-prefix --end-of-options --no-index ${secret} /dev/null`, 30);
+    assert.equal(swallowed.code, 2, swallowed.output);
+    assert.doesNotMatch(swallowed.output, /leaked-host-secret/);
+
+    fs.mkdirSync(home.workspace, { recursive: true });
+    fs.writeFileSync(path.join(home.workspace, "file.txt"), "hello\n");
+    const ordinary = await backend.run("git diff -- file.txt", 30);
+    assert.notEqual(ordinary.code, 2, ordinary.output);
+    assert.doesNotMatch(ordinary.output, /is not allowed here/);
   } finally {
     cleanup();
   }

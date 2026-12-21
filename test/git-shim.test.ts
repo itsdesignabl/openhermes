@@ -190,6 +190,25 @@ test("git diff of a file outside the repository is refused, and a diff inside it
     assert.match(inside.output, /\+dirty/);
     assert.doesNotMatch(inside.output, /SECRET_OUTSIDE/);
 
+    // A search string or prefix that happens to name an outside file is the option's value, not a path.
+    for (const command of [`git diff -S ${q(secret)} -- file.txt`, `git diff -G ${q(outside)} -- file.txt`, `git diff --src-prefix ${q(outside + "/")} -- file.txt`]) {
+      const searched = await backend.run(command, 30);
+      assert.notEqual(searched.code, 2, `${command}: ${searched.output}`);
+      assert.doesNotMatch(searched.output, /SECRET_OUTSIDE|is outside this repository/, command);
+    }
+    // ...but an option whose value is optional does not hide the next word.
+    const optional = await backend.run(`git diff -U ${q(secret)} /dev/null`, 30);
+    assert.equal(optional.code, 2, optional.output);
+    assert.doesNotMatch(optional.output, /SECRET_OUTSIDE/);
+
+    // Each relative -C is taken from the directory the previous one moved to.
+    // Taking only the last one would check ../file.txt, which is outside the repository.
+    fs.mkdirSync(path.join(repo, "sub"));
+    fs.writeFileSync(path.join(path.dirname(repo), "file.txt"), "not the repository's\n");
+    const moved = await backend.run("git -C sub -C .. diff -- file.txt", 30);
+    assert.equal(moved.code, 0, moved.output);
+    assert.match(moved.output, /\+dirty/);
+
     const relative = path.relative(repo, secret);
     const again = await backend.run(`git diff ${q(relative)} /dev/null`, 30);
     assert.equal(again.code, 2, again.output);
@@ -212,6 +231,12 @@ test("diffOutsideArg names a path outside the work tree and leaves a path inside
     assert.equal(diffOutsideArg(["diff", "--", "file.txt"], repo), null);
     assert.equal(diffOutsideArg(["diff", "--no-index", "file.txt", "file.txt"], repo), "--no-index");
     assert.equal(diffOutsideArg(["log", "-1", secret], repo), null);
+    // An option's value is not a path, but a word after an option whose value is optional is.
+    assert.equal(diffOutsideArg(["diff", "-S", secret, "--", "file.txt"], repo), null);
+    assert.equal(diffOutsideArg(["diff", "--src-prefix", secret, "--", "file.txt"], repo), null);
+    assert.equal(diffOutsideArg(["diff", "-S", "x", secret, "/dev/null"], repo), secret);
+    assert.equal(diffOutsideArg(["diff", "-U", secret, "/dev/null"], repo), secret);
+    assert.equal(diffOutsideArg(["diff", "--relative", secret, "/dev/null"], repo), secret);
     assert.equal(diffOutsideArg(["diff"], dir), null);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

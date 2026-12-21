@@ -63,6 +63,42 @@ function diffCommandIndex(args: readonly string[]): number {
  */
 const REFUSED = new Set(["--textc", "--textco", "--textcon", "--textconv", "--ext-d", "--ext-di", "--ext-dif", "--ext-diff"]);
 
+/**
+ * `git diff` options that always take the next word as their value (Git 2.43), so that word is a
+ * search string, prefix or file name for the option, not a path to compare: `git diff -S /bin/sh`
+ * searches for the text "/bin/sh". Options whose value is optional (`-U`, `--relative`, `--color`,
+ * `-M`) are left out: Git reads a separate word after them as a path.
+ */
+const DIFF_TAKES_VALUE = new Set([
+  "-S",
+  "-G",
+  "-O",
+  "-I",
+  "-l",
+  "--src-prefix",
+  "--dst-prefix",
+  "--line-prefix",
+  "--output",
+  "--output-indicator-new",
+  "--output-indicator-old",
+  "--output-indicator-context",
+  "--find-object",
+  "--diff-filter",
+  "--anchored",
+  "--ignore-matching-lines",
+  "--word-diff-regex",
+  "--color-moved-ws",
+  "--ws-error-highlight",
+  "--diff-algorithm",
+  "--inter-hunk-context",
+  "--stat-width",
+  "--stat-name-width",
+  "--stat-graph-width",
+  "--stat-count",
+  "--rotate-to",
+  "--skip-to",
+]);
+
 /** True when `file` is `root` or a path inside it. Both are already absolute. */
 function insideRoot(file: string, root: string): boolean {
   const rel = path.relative(root, file);
@@ -161,7 +197,16 @@ export function diffOutsideArg(args: readonly string[], cwd: string): string | n
 
   const root = workTree(start, explicit);
   let paths = false;
+  let value = false;
   for (const a of args.slice(i + 1)) {
+    if (value) {
+      value = false;
+      continue;
+    }
+    if (!paths && DIFF_TAKES_VALUE.has(a)) {
+      value = true;
+      continue;
+    }
     if (!paths && a === "--") {
       paths = true;
       continue;
@@ -284,7 +329,13 @@ while [ $# -gt 0 ]; do
         eval "exec \\"\\$real\\" $orig"
       fi
       case $a in
-        -C) git_cd=$1 ;;
+        -C)
+          # Each relative -C is taken from the directory the previous one moved to.
+          case $1 in
+            /*) git_cd=$1 ;;
+            *) git_cd=\${git_cd:+\$git_cd/}$1 ;;
+          esac
+          ;;
         --work-tree) git_wt=$1 ;;
       esac
       before="$before $(quote "$a") $(quote "$1")"
@@ -292,7 +343,12 @@ while [ $# -gt 0 ]; do
       ;;
     -C*|--git-dir=*|--work-tree=*|--namespace=*|--config-env=*|--exec-path=*)
       case $a in
-        -C*) git_cd=\${a#-C} ;;
+        -C*)
+          case \${a#-C} in
+            /*) git_cd=\${a#-C} ;;
+            *) git_cd=\${git_cd:+\$git_cd/}\${a#-C} ;;
+          esac
+          ;;
         --work-tree=*) git_wt=\${a#--work-tree=} ;;
       esac
       before="$before $(quote "$a")"
@@ -357,7 +413,12 @@ while [ $# -gt 0 ]; do
           done
         fi
         paths=
+        value=
         for x in "$@"; do
+          if [ -n "$value" ]; then
+            value=
+            continue
+          fi
           if [ -z "$paths" ] && [ "$x" = -- ]; then
             paths=1
             continue
@@ -367,6 +428,11 @@ while [ $# -gt 0 ]; do
               --no-index|--no-index=*)
                 echo "git: --no-index is not allowed here, since it reads files that are not part of the repository" >&2
                 exit 2
+                ;;
+              -S|-G|-O|-I|-l|--src-prefix|--dst-prefix|--line-prefix|--output|--output-indicator-new|--output-indicator-old|--output-indicator-context|--find-object|--diff-filter|--anchored|--ignore-matching-lines|--word-diff-regex|--color-moved-ws|--ws-error-highlight|--diff-algorithm|--inter-hunk-context|--stat-width|--stat-name-width|--stat-graph-width|--stat-count|--rotate-to|--skip-to)
+                # The next word is this option's value, not a path (see DIFF_TAKES_VALUE)
+                value=1
+                continue
                 ;;
               -*)
                 continue

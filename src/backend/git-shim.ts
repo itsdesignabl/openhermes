@@ -69,14 +69,18 @@ function refusedOutput(arg: string): boolean {
 }
 
 /**
- * The option that makes the wrapper refuse a command, or null. Only options count: after `--` or
- * `--end-of-options` the same words are path names.
+ * The option that makes the wrapper refuse a command, or null. Only options count: after `--` the same
+ * words are path names. `--end-of-options` is not that boundary. The previous option can take it as a
+ * value (`git log -p --src-prefix --end-of-options --textconv`), and Git still reads the following word
+ * as an option. Those commands match the `git log` / `git diff` allowlist, so the flag would run a
+ * program from the repository with no approval. A path that is literally one of these words is written
+ * after `--`.
  */
 export function refusedGitArg(args: readonly string[]): string | null {
   const i = diffCommandIndex(args);
   if (i < 0) return null;
   for (const a of args.slice(i + 1)) {
-    if (a === "--" || a === "--end-of-options") return null;
+    if (a === "--") return null;
     if (REFUSED.has(a) || refusedOutput(a)) return a;
   }
   return null;
@@ -166,13 +170,14 @@ while [ $# -gt 0 ]; do
     diff|log|show|format-patch|range-diff)
       # A later --textconv or --ext-diff would undo the flags added here, so those are refused
       # (with the longer abbreviations a newer Git might accept). --output writes a file, including
-      # into .git, so it is refused too. After -- they are path names.
+      # into .git, so it is refused too. Only a lone -- ends options: --end-of-options can be the
+      # previous option's value, and the next word is still an option.
       rest=
       options=1
       for x in "$@"; do
         if [ -n "$options" ]; then
           case $x in
-            --|--end-of-options)
+            --)
               options=
               ;;
             --textc|--textco|--textcon|--textconv|--ext-d|--ext-di|--ext-dif|--ext-diff)

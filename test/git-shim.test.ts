@@ -219,6 +219,14 @@ test("git diff of a file outside the repository is refused, and a diff inside it
       assert.doesNotMatch(refused.output, /SECRET_OUTSIDE/, command);
     }
 
+    // After --end-of-options Git reads -S as a file name, and outside a work tree it
+    // prints the next word's file; that word is a path to check, not -S's value.
+    fs.writeFileSync(path.join(home.workspace, "-S"), "");
+    const ended = await backend.run(`git diff --end-of-options -S ${q(secret)}`, 30);
+    assert.equal(ended.code, 2, ended.output);
+    assert.doesNotMatch(ended.output, /SECRET_OUTSIDE/);
+    fs.rmSync(path.join(home.workspace, "-S"));
+
     const repo = home.workspace;
     const git = (...args: string[]) => {
       const result = spawnSync("git", args, { cwd: repo, encoding: "utf8" });
@@ -284,6 +292,10 @@ test("diffOutsideArg names a path outside the work tree and leaves a path inside
     assert.equal(diffOutsideArg(["diff", "-S", "x", secret, "/dev/null"], repo), secret);
     assert.equal(diffOutsideArg(["diff", "-U", secret, "/dev/null"], repo), secret);
     assert.equal(diffOutsideArg(["diff", "--relative", secret, "/dev/null"], repo), secret);
+    // After `--end-of-options` a word spelled like an option is a path, so it does not hide the next one.
+    assert.equal(diffOutsideArg(["diff", "--end-of-options", "-S", secret], dir), secret);
+    assert.equal(diffOutsideArg(["diff", "--end-of-options", "-S", secret], repo), secret);
+    assert.equal(diffOutsideArg(["diff", "--src-prefix", "--end-of-options", "--no-index", "file.txt", "file.txt"], repo), "--no-index");
     assert.equal(diffOutsideArg(["diff"], dir), null);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

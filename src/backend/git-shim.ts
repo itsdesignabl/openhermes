@@ -204,13 +204,17 @@ export function diffOutsideArg(args: readonly string[], cwd: string): string | n
 
   const root = workTree(start, explicit);
   let paths = false;
+  // After a real `--end-of-options` Git reads every word as a path, `-S` or `-x/file` included. One
+  // swallowed as an option's value looks the same here, so from that word on nothing is skipped as
+  // an option or a value: every word that exists is checked.
+  let ended = false;
   let value = false;
   for (const a of args.slice(i + 1)) {
     if (value) {
       value = false;
       continue;
     }
-    if (!paths && DIFF_TAKES_VALUE.has(a)) {
+    if (!paths && !ended && DIFF_TAKES_VALUE.has(a)) {
       value = true;
       continue;
     }
@@ -219,7 +223,11 @@ export function diffOutsideArg(args: readonly string[], cwd: string): string | n
       continue;
     }
     if (!paths && (a === "--no-index" || a.startsWith("--no-index="))) return a;
-    if (!paths && a.startsWith("-")) continue;
+    if (!paths && a === "--end-of-options") {
+      ended = true;
+      continue;
+    }
+    if (!paths && !ended && a.startsWith("-")) continue;
     const got = physical(path.resolve(start, a));
     if (!got) continue;
     if (!root || !insideRoot(got, root)) return a;
@@ -430,6 +438,9 @@ while [ $# -gt 0 ]; do
           done
         fi
         paths=
+        # After a real --end-of-options every word is a path, -S included; one swallowed as an
+        # option's value looks the same, so from there on every word that exists is checked.
+        ended=
         value=
         for x in "$@"; do
           if [ -n "$value" ]; then
@@ -446,6 +457,14 @@ while [ $# -gt 0 ]; do
                 echo "git: --no-index is not allowed here, since it reads files that are not part of the repository" >&2
                 exit 2
                 ;;
+              --end-of-options)
+                ended=1
+                continue
+                ;;
+            esac
+          fi
+          if [ -z "$paths" ] && [ -z "$ended" ]; then
+            case $x in
               -S|-G|-O|-I|-l|--src-prefix|--dst-prefix|--line-prefix|--output|--output-indicator-new|--output-indicator-old|--output-indicator-context|--find-object|--diff-filter|--anchored|--ignore-matching-lines|--word-diff-regex|--color-moved-ws|--ws-error-highlight|--diff-algorithm|--inter-hunk-context|--stat-width|--stat-name-width|--stat-graph-width|--stat-count|--rotate-to|--skip-to)
                 # The next word is this option's value, not a path (see DIFF_TAKES_VALUE)
                 value=1

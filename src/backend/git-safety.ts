@@ -6,7 +6,8 @@
  * `diff.<driver>.textconv` and `diff.<driver>.command`. That still leaves filters: `filter.<driver>.clean`
  * runs during `git status` and `git diff` too, and cannot be turned off without breaking Git LFS and
  * similar filters a person sets up in their own config. What stops a planted repository config is that
- * commands may not write into `.git` (a clone does not copy one); all of this is defence in depth.
+ * file tools may not write into `.git`, the wrapper refuses `--output` on those commands, and a
+ * command that names `.git` is shown for approval even when it is otherwise allowlisted.
  * A person's own terminal is unchanged.
  */
 export function gitSafetyOverrides(platform: NodeJS.Platform = process.platform): [key: string, value: string][] {

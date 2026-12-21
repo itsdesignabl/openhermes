@@ -8,6 +8,8 @@ import type { Home } from "../kernel/home.js";
  * Commands that turn a diff driver from the repository into a program (`diff.<name>.textconv`,
  * `diff.external`). `git log` and `git diff` are on the starter allowlist, so that program would
  * run with no approval. `--no-textconv` and `--no-ext-diff` keep Git's own diff.
+ * `--output` is refused on these commands too: it writes a file, and `git log --output=.git/config`
+ * can plant a `filter.<name>.clean` that the next allowlisted `git diff` then runs.
  */
 const DIFF_COMMANDS = new Set(["diff", "log", "show", "format-patch", "range-diff"]);
 
@@ -61,6 +63,11 @@ function diffCommandIndex(args: readonly string[]): number {
  */
 const REFUSED = new Set(["--textc", "--textco", "--textcon", "--textconv", "--ext-d", "--ext-di", "--ext-dif", "--ext-diff"]);
 
+/** `--output` writes a file. Git 2.43 does not accept a shorter abbreviation of it. */
+function refusedOutput(arg: string): boolean {
+  return arg === "--output" || arg.startsWith("--output=");
+}
+
 /**
  * The option that makes the wrapper refuse a command, or null. Only options count: after `--` the same
  * words are path names. `--end-of-options` is not that boundary. The previous option can take it as a
@@ -74,7 +81,7 @@ export function refusedGitArg(args: readonly string[]): string | null {
   if (i < 0) return null;
   for (const a of args.slice(i + 1)) {
     if (a === "--") return null;
-    if (REFUSED.has(a)) return a;
+    if (REFUSED.has(a) || refusedOutput(a)) return a;
   }
   return null;
 }
@@ -162,8 +169,9 @@ while [ $# -gt 0 ]; do
       ;;
     diff|log|show|format-patch|range-diff)
       # A later --textconv or --ext-diff would undo the flags added here, so those are refused
-      # (with the longer abbreviations a newer Git might accept). Only a lone -- ends options:
-      # --end-of-options can be the previous option's value, and the next word is still an option.
+      # (with the longer abbreviations a newer Git might accept). --output writes a file, including
+      # into .git, so it is refused too. Only a lone -- ends options: --end-of-options can be the
+      # previous option's value, and the next word is still an option.
       rest=
       options=1
       for x in "$@"; do
@@ -174,6 +182,10 @@ while [ $# -gt 0 ]; do
               ;;
             --textc|--textco|--textcon|--textconv|--ext-d|--ext-di|--ext-dif|--ext-diff)
               echo "git: $x is not allowed here, since it runs a program named in the repository's config" >&2
+              exit 2
+              ;;
+            --output|--output=*)
+              echo "git: $x is not allowed here, since it writes a file" >&2
               exit 2
               ;;
           esac
@@ -305,7 +317,10 @@ function findRealGit(): string | null {
 export function runGitShim(argv: readonly string[] = process.argv.slice(2)): void {
   const refused = refusedGitArg(argv);
   if (refused) {
-    process.stderr.write(`git: ${refused} is not allowed here, since it runs a program named in the repository's config\n`);
+    const why = refused === "--output" || refused.startsWith("--output=")
+      ? "it writes a file"
+      : "it runs a program named in the repository's config";
+    process.stderr.write(`git: ${refused} is not allowed here, since ${why}\n`);
     process.exit(2);
   }
   const real = findRealGit();

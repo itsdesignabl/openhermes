@@ -10,6 +10,8 @@ import type { Home } from "../kernel/home.js";
  * run with no approval. `--no-textconv` and `--no-ext-diff` keep Git's own diff.
  * `git diff` also compares two paths on disk, with or without `--no-index`, and would print a file
  * outside the repository. That read is refused.
+ * `--output` is refused on these commands too: it writes a file, and `git log --output=.git/config`
+ * can plant a `filter.<name>.clean` that the next allowlisted `git diff` then runs.
  */
 const DIFF_COMMANDS = new Set(["diff", "log", "show", "format-patch", "range-diff"]);
 
@@ -62,6 +64,11 @@ function diffCommandIndex(args: readonly string[]): number {
  * Git accepts them (2.43 does not). `--text` and `--extended-regexp` are other options and stay allowed.
  */
 const REFUSED = new Set(["--textc", "--textco", "--textcon", "--textconv", "--ext-d", "--ext-di", "--ext-dif", "--ext-diff"]);
+
+/** `--output` writes a file. Git 2.43 does not accept a shorter abbreviation of it. */
+function refusedOutput(arg: string): boolean {
+  return arg === "--output" || arg.startsWith("--output=");
+}
 
 /**
  * `git diff` options that always take the next word as their value (Git 2.43), so that word is a
@@ -221,15 +228,19 @@ export function diffOutsideArg(args: readonly string[], cwd: string): string | n
 }
 
 /**
- * The option that makes the wrapper refuse a command, or null. Only options count: after `--` or
- * `--end-of-options` the same words are path names.
+ * The option that makes the wrapper refuse a command, or null. Only options count: after `--` the same
+ * words are path names. `--end-of-options` is not that boundary. The previous option can take it as a
+ * value (`git log -p --src-prefix --end-of-options --textconv`), and Git still reads the following word
+ * as an option. Those commands match the `git log` / `git diff` allowlist, so the flag would run a
+ * program from the repository with no approval. A path that is literally one of these words is written
+ * after `--`.
  */
 export function refusedGitArg(args: readonly string[]): string | null {
   const i = diffCommandIndex(args);
   if (i < 0) return null;
   for (const a of args.slice(i + 1)) {
-    if (a === "--" || a === "--end-of-options") return null;
-    if (REFUSED.has(a)) return a;
+    if (a === "--") return null;
+    if (REFUSED.has(a) || refusedOutput(a)) return a;
   }
   return null;
 }
@@ -358,17 +369,23 @@ while [ $# -gt 0 ]; do
       ;;
     diff|log|show|format-patch|range-diff)
       # A later --textconv or --ext-diff would undo the flags added here, so those are refused
-      # (with the longer abbreviations a newer Git might accept). After -- they are path names.
+      # (with the longer abbreviations a newer Git might accept). --output writes a file, including
+      # into .git, so it is refused too. Only a lone -- ends options: --end-of-options can be the
+      # previous option's value, and the next word is still an option.
       rest=
       options=1
       for x in "$@"; do
         if [ -n "$options" ]; then
           case $x in
-            --|--end-of-options)
+            --)
               options=
               ;;
             --textc|--textco|--textcon|--textconv|--ext-d|--ext-di|--ext-dif|--ext-diff)
               echo "git: $x is not allowed here, since it runs a program named in the repository's config" >&2
+              exit 2
+              ;;
+            --output|--output=*)
+              echo "git: $x is not allowed here, since it writes a file" >&2
               exit 2
               ;;
           esac
@@ -576,7 +593,10 @@ function findRealGit(): string | null {
 export function runGitShim(argv: readonly string[] = process.argv.slice(2)): void {
   const refused = refusedGitArg(argv);
   if (refused) {
-    process.stderr.write(`git: ${refused} is not allowed here, since it runs a program named in the repository's config\n`);
+    const why = refused === "--output" || refused.startsWith("--output=")
+      ? "it writes a file"
+      : "it runs a program named in the repository's config";
+    process.stderr.write(`git: ${refused} is not allowed here, since ${why}\n`);
     process.exit(2);
   }
   const outside = diffOutsideArg(argv, process.cwd());

@@ -57,11 +57,29 @@ test("diff commands are told not to run a repository program, and other commands
     ["diff", "--ext-diff"],
     ["--no-pager", "show", "--textco", "HEAD"],
     ["diff", "--ext-d"],
-    // ...but not as path names, nor options that only start the same way
-    ["log", "-p", "--", "--textconv"],
+    // --output writes a file, so a diff command cannot plant .git/config or overwrite a work tree file
+    ["log", "-1", "--output=.git/config"],
+    ["diff", "--output", "file.txt"],
+    ["log", "-1", "--output", "history.txt"],
+    // `--output` after a swallowed `--end-of-options` is still an option, and still writes
+    ["log", "-1", "--src-prefix", "--end-of-options", "--output=.git/config"],
+    // `--end-of-options` can be the previous option's value, so the following word is still an option.
+    ["log", "-p", "-1", "--src-prefix", "--end-of-options", "--textconv"],
+    ["diff", "--dst-prefix", "--end-of-options", "--ext-diff"],
+    ["diff", "--output", "--end-of-options", "--ext-diff"],
+    ["log", "-p", "-1", "--line-prefix", "--end-of-options", "--textc"],
+    ["log", "-S", "--end-of-options", "--textconv"],
+    // A real `--end-of-options` makes the next word a path, but the same command with a value-taking
+    // option in front of it does not. The word is refused either way; a path of that name goes after `--`.
     ["diff", "--end-of-options", "--ext-diff"],
+    // ...but not as path names after `--`, nor options that only start the same way
+    ["log", "-p", "--", "--textconv"],
+    ["diff", "--end-of-options", "--", "--ext-diff"],
+    ["log", "-p", "--", "--output=file.txt"],
     ["diff", "--text", "--extended-regexp"],
+    ["diff", "--output-indicator-new", "+"],
     ["status", "--textconv"],
+    ["status", "--output=file.txt"],
   ];
   for (const args of cases) {
     assert.deepEqual(wrappedArgs(args), refusedGitArg(args) ? null : rewriteGitArgs(args), args.join(" "));
@@ -69,8 +87,14 @@ test("diff commands are told not to run a repository program, and other commands
   assert.deepEqual(rewriteGitArgs(["log", "-p"]), ["log", "--no-textconv", "--no-ext-diff", "-p"]);
   assert.deepEqual(rewriteGitArgs(["status"]), ["status"]);
   assert.equal(refusedGitArg(["log", "-p", "--textconv"]), "--textconv");
+  assert.equal(refusedGitArg(["log", "-p", "-1", "--src-prefix", "--end-of-options", "--textconv"]), "--textconv");
   assert.equal(refusedGitArg(["diff", "--", "--ext-diff"]), null);
+  assert.equal(refusedGitArg(["diff", "--end-of-options", "--", "--ext-diff"]), null);
   assert.equal(refusedGitArg(["status", "--ext-diff"]), null);
+  assert.equal(refusedGitArg(["log", "-1", "--output=.git/config"]), "--output=.git/config");
+  assert.equal(refusedGitArg(["diff", "--output", "file.txt"]), "--output");
+  assert.equal(refusedGitArg(["log", "--", "--output=file.txt"]), null);
+  assert.equal(refusedGitArg(["diff", "--output-indicator-new=+"]), null);
 });
 
 test("the command prefix installs a wrapper that the rest of the script uses", { skip: posix ? false : "the prefix is a POSIX shell script" }, () => {
@@ -139,13 +163,36 @@ test("git log does not run a textconv from the repository, and git diff still sh
     assert.match(diff.output, /\+dirty/);
     assert.doesNotMatch(diff.output, /external diff died/);
 
+    // A real end-of-options marker, not sitting in an option's value, still limits the diff to that path.
+    const ended = await backend.run("git diff --end-of-options -- file.txt", 30);
+    assert.equal(ended.code, 0, ended.output);
+    assert.equal(fs.existsSync(proof), false, "git diff --end-of-options ran the repository textconv");
+    assert.match(ended.output, /\+dirty/);
+
     // The allowlist matches the start of a command, so a later option must not turn the program back on.
-    for (const command of ["git log -p -1 --textconv", "git diff --ext-diff", "git diff --textconv -- file.txt"]) {
+    // `--src-prefix` takes the next word, so `--end-of-options` there is a prefix and `--textconv` is still a flag.
+    for (const command of [
+      "git log -p -1 --textconv",
+      "git diff --ext-diff",
+      "git diff --textconv -- file.txt",
+      "git log -p -1 --src-prefix --end-of-options --textconv",
+      "git diff --dst-prefix --end-of-options --ext-diff",
+      "git log -p -1 --output --end-of-options --textconv",
+    ]) {
       const refused = await backend.run(command, 30);
       assert.equal(refused.code, 2, `${command}: ${refused.output}`);
       assert.match(refused.output, /is not allowed here/);
       assert.equal(fs.existsSync(proof), false, `${command} ran the repository program`);
     }
+    const planted = path.join(repo, ".git", "config");
+    const before = fs.readFileSync(planted, "utf8");
+    const wrote = await backend.run("git log -1 --format=pwned --output=.git/config", 30);
+    assert.equal(wrote.code, 2, wrote.output);
+    assert.match(wrote.output, /writes a file/);
+    assert.equal(fs.readFileSync(planted, "utf8"), before, "git log --output rewrote the repository config");
+    const swallowed = await backend.run("git log -1 --format=pwned --src-prefix --end-of-options --output=.git/config", 30);
+    assert.equal(swallowed.code, 2, swallowed.output);
+    assert.equal(fs.readFileSync(planted, "utf8"), before, "git log --output after a swallowed --end-of-options rewrote the config");
   } finally {
     cleanup();
   }

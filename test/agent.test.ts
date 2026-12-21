@@ -311,6 +311,43 @@ test("a Git folder cannot be written, and git status does not run a program from
   );
 });
 
+test("an allowlisted command that names .git still asks when the vault is not writable", async () => {
+  const { home, cleanup } = tempHome();
+  try {
+    fs.writeFileSync(
+      path.join(home.vault, "System", "config.md"),
+      `---\n${JSON.stringify({ learning: { enabled: false }, backend: { type: "ssh", ssh: { host: "" } } })}\n---\n`,
+    );
+    const asked: string[] = [];
+    const provider = new ScriptedProvider([
+      { calls: [{ name: "run_command", args: { command: "git log -1 --output=.git/config" } }] },
+      { calls: [{ name: "run_command", args: { command: "git status" } }] },
+      { content: "ok" },
+    ]);
+    const app = await App.start(home, {
+      provider,
+      watch: false,
+      approver: async (action, detail) => {
+        asked.push(`${action}: ${detail}`);
+        return false;
+      },
+    });
+    try {
+      assert.equal(app.backend.vaultWritable, false);
+      await app.send("go");
+      const outputs = provider.lastToolOutputs();
+      assert.equal(asked.length, 1, "git status stayed allowlisted, and writing .git asked");
+      assert.match(asked[0]!, /git log -1 --output=\.git\/config/);
+      assert.match(outputs[0]!, /declined/);
+      assert.match(outputs[1]!, /host is not set/);
+    } finally {
+      await app.stop();
+    }
+  } finally {
+    cleanup();
+  }
+});
+
 test("commands run in the workspace; allowlisted ones need no approval", async () => {
   await withApp(
     [

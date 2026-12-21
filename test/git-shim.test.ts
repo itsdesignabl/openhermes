@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { GIT_WRAPPER_SH, posixGitCommandPrefix, posixWithGitWrapper, refusedGitArg, rewriteGitArgs, withPathFirst } from "../src/backend/git-shim.js";
+import { GIT_WRAPPER_SH, diffOutsideArg, posixGitCommandPrefix, posixWithGitWrapper, refusedGitArg, rewriteGitArgs, withPathFirst } from "../src/backend/git-shim.js";
 import { LocalBackend } from "../src/backend/local.js";
 import { tempHome } from "./helpers.js";
 
@@ -148,6 +148,73 @@ test("git log does not run a textconv from the repository, and git diff still sh
     }
   } finally {
     cleanup();
+  }
+});
+
+test("git diff of a file outside the repository is refused, and a diff inside it still runs", { skip: posix ? false : "uses a POSIX shell" }, async () => {
+  const { home, outside, cleanup } = tempHome();
+  const secret = path.join(outside, "secret.txt");
+  fs.writeFileSync(secret, "SECRET_OUTSIDE\n");
+  const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+  try {
+    // Git 2.43 compares the two paths on disk without --no-index, in or out of a work tree.
+    const plain = spawnSync("git", ["diff", secret, "/dev/null"], { cwd: home.workspace, encoding: "utf8" });
+    assert.match(plain.stdout, /SECRET_OUTSIDE/);
+
+    const backend = new LocalBackend(home);
+    for (const command of [
+      `git diff ${q(secret)} /dev/null`,
+      `git diff --stat ${q(secret)} /dev/null`,
+      `git diff --no-index ${q(secret)} /dev/null`,
+    ]) {
+      const refused = await backend.run(command, 30);
+      assert.equal(refused.code, 2, `${command}: ${refused.output}`);
+      assert.doesNotMatch(refused.output, /SECRET_OUTSIDE/, command);
+    }
+
+    const repo = home.workspace;
+    const git = (...args: string[]) => {
+      const result = spawnSync("git", args, { cwd: repo, encoding: "utf8" });
+      assert.equal(result.status, 0, `${args.join(" ")}: ${result.stderr}`);
+    };
+    git("init", "-q");
+    git("config", "user.email", "t@example.com");
+    git("config", "user.name", "t");
+    fs.writeFileSync(path.join(repo, "file.txt"), "hello\n");
+    git("add", "file.txt");
+    git("commit", "-q", "-m", "add");
+    fs.appendFileSync(path.join(repo, "file.txt"), "dirty\n");
+
+    const inside = await backend.run("git diff -- file.txt", 30);
+    assert.equal(inside.code, 0, inside.output);
+    assert.match(inside.output, /\+dirty/);
+    assert.doesNotMatch(inside.output, /SECRET_OUTSIDE/);
+
+    const relative = path.relative(repo, secret);
+    const again = await backend.run(`git diff ${q(relative)} /dev/null`, 30);
+    assert.equal(again.code, 2, again.output);
+    assert.doesNotMatch(again.output, /SECRET_OUTSIDE/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("diffOutsideArg names a path outside the work tree and leaves a path inside it", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "oh-diff-outside-"));
+  const repo = path.join(dir, "repo");
+  fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
+  fs.writeFileSync(path.join(repo, "file.txt"), "in\n");
+  const secret = path.join(dir, "secret.txt");
+  fs.writeFileSync(secret, "SECRET_OUTSIDE\n");
+  try {
+    assert.equal(diffOutsideArg(["diff", secret, "/dev/null"], repo), secret);
+    assert.equal(diffOutsideArg(["diff", "--stat", secret, "/dev/null"], repo), secret);
+    assert.equal(diffOutsideArg(["diff", "--", "file.txt"], repo), null);
+    assert.equal(diffOutsideArg(["diff", "--no-index", "file.txt", "file.txt"], repo), "--no-index");
+    assert.equal(diffOutsideArg(["log", "-1", secret], repo), null);
+    assert.equal(diffOutsideArg(["diff"], dir), null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 

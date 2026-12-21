@@ -8,6 +8,8 @@ import type { Home } from "../kernel/home.js";
  * Commands that turn a diff driver from the repository into a program (`diff.<name>.textconv`,
  * `diff.external`). `git log` and `git diff` are on the starter allowlist, so that program would
  * run with no approval. `--no-textconv` and `--no-ext-diff` keep Git's own diff.
+ * `git diff` also compares two paths on disk, with or without `--no-index`, and would print a file
+ * outside the repository. That read is refused.
  * `--output` is refused on these commands too: it writes a file, and `git log --output=.git/config`
  * can plant a `filter.<name>.clean` that the next allowlisted `git diff` then runs.
  */
@@ -69,6 +71,171 @@ function refusedOutput(arg: string): boolean {
 }
 
 /**
+ * `git diff` options that always take the next word as their value (Git 2.43), so that word is a
+ * search string, prefix or file name for the option, not a path to compare: `git diff -S /bin/sh`
+ * searches for the text "/bin/sh". Options whose value is optional (`-U`, `--relative`, `--color`,
+ * `-M`) are left out: Git reads a separate word after them as a path.
+ */
+const DIFF_TAKES_VALUE = new Set([
+  "-S",
+  "-G",
+  "-O",
+  "-I",
+  "-l",
+  "--src-prefix",
+  "--dst-prefix",
+  "--line-prefix",
+  "--output",
+  "--output-indicator-new",
+  "--output-indicator-old",
+  "--output-indicator-context",
+  "--find-object",
+  "--diff-filter",
+  "--anchored",
+  "--ignore-matching-lines",
+  "--word-diff-regex",
+  "--color-moved-ws",
+  "--ws-error-highlight",
+  "--diff-algorithm",
+  "--inter-hunk-context",
+  "--stat-width",
+  "--stat-name-width",
+  "--stat-graph-width",
+  "--stat-count",
+  "--rotate-to",
+  "--skip-to",
+]);
+
+/** True when `file` is `root` or a path inside it. Both are already absolute. */
+function insideRoot(file: string, root: string): boolean {
+  const rel = path.relative(root, file);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+/**
+ * The path of an existing entry, with the directory part made physical. A symlink is judged by where
+ * the link itself sits, not by what it points at: `git diff` of a link inside the repository prints
+ * the link text, and following it would refuse an ordinary diff of that link.
+ */
+function physical(p: string): string | null {
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(p);
+  } catch {
+    return null;
+  }
+  try {
+    if (st.isDirectory() && !st.isSymbolicLink()) return fs.realpathSync(p);
+    return path.join(fs.realpathSync(path.dirname(p)), path.basename(p));
+  } catch {
+    return null;
+  }
+}
+
+/** The work tree Git would use, or null when this directory is not inside one. */
+function workTree(start: string, explicit: string | null): string | null {
+  if (explicit) {
+    const abs = path.resolve(start, explicit);
+    try {
+      return fs.realpathSync(abs);
+    } catch {
+      return abs;
+    }
+  }
+  let dir: string;
+  try {
+    dir = fs.realpathSync(start);
+  } catch {
+    return null;
+  }
+  for (;;) {
+    if (fs.existsSync(path.join(dir, ".git"))) return dir;
+    const parent = path.dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+}
+
+/**
+ * The argument that would make `git diff` read a path outside the repository, or null.
+ * `git diff` is on the starter allowlist. Git compares two paths on disk when `--no-index` is set,
+ * and also when that flag is omitted and the command is not in a work tree, or one of the two paths
+ * is outside it. The file tools refuse a path outside the home folder; this read would not.
+ * A path that does not exist is left alone: Git cannot print it.
+ */
+export function diffOutsideArg(args: readonly string[], cwd: string): string | null {
+  let start = cwd;
+  let explicit: string | null = null;
+  let i = 0;
+  for (; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "-C" || a === "--work-tree") {
+      if (i + 1 >= args.length) return null;
+      const value = args[++i]!;
+      if (a === "-C") start = path.resolve(start, value);
+      else explicit = value;
+      continue;
+    }
+    if (a.startsWith("-C") && a.length > 2) {
+      start = path.resolve(start, a.slice(2));
+      continue;
+    }
+    if (a.startsWith("--work-tree=")) {
+      explicit = a.slice("--work-tree=".length);
+      continue;
+    }
+    if (TAKES_VALUE.has(a)) {
+      if (i + 1 >= args.length) return null;
+      i += 1;
+      continue;
+    }
+    if (
+      a.startsWith("--git-dir=") ||
+      a.startsWith("--namespace=") ||
+      a.startsWith("--config-env=") ||
+      a.startsWith("--exec-path=")
+    ) {
+      continue;
+    }
+    if (STANDALONE.has(a)) continue;
+    break;
+  }
+  if (args[i] !== "diff") return null;
+
+  const root = workTree(start, explicit);
+  let paths = false;
+  // After a real `--end-of-options` Git reads every word as a path, `-S` or `-x/file` included. One
+  // swallowed as an option's value looks the same here, so from that word on nothing is skipped as
+  // an option or a value: every word that exists is checked.
+  let ended = false;
+  let value = false;
+  for (const a of args.slice(i + 1)) {
+    if (value) {
+      value = false;
+      continue;
+    }
+    if (!paths && !ended && DIFF_TAKES_VALUE.has(a)) {
+      value = true;
+      continue;
+    }
+    if (!paths && a === "--") {
+      paths = true;
+      continue;
+    }
+    if (!paths && (a === "--no-index" || a.startsWith("--no-index="))) return a;
+    if (!paths && a === "--end-of-options") {
+      ended = true;
+      continue;
+    }
+    if (!paths && !ended && a.startsWith("-")) continue;
+    const got = physical(path.resolve(start, a));
+    if (!got) continue;
+    if (!root || !insideRoot(got, root)) return a;
+  }
+  return null;
+}
+
+/**
  * The option that makes the wrapper refuse a command, or null. Only options count: after `--` the same
  * words are path names. `--end-of-options` is not that boundary. The previous option can take it as a
  * value (`git log -p --src-prefix --end-of-options --textconv`), and Git still reads the following word
@@ -125,6 +292,26 @@ if [ -z "$real" ]; then
   exit 127
 fi
 
+# Physical path of an existing entry, or empty. The directory part follows links; the last name
+# is kept, so a link inside the repository is still inside it.
+phys() {
+  p=$1
+  [ -e "$p" ] || [ -L "$p" ] || return 0
+  if [ -d "$p" ] && [ ! -L "$p" ]; then
+    (cd "$p" && pwd -P)
+    return 0
+  fi
+  parent=\${p%/*}
+  name=\${p##*/}
+  if [ "\$parent" = "\$p" ]; then
+    parent=.
+  elif [ -z "\$parent" ]; then
+    parent=/
+  fi
+  dir=\$(cd "\$parent" 2>/dev/null && pwd -P) || return 0
+  printf '%s/%s\\n' "\$dir" "\$name"
+}
+
 # Single-quote a word, including one that itself contains a single quote.
 quote() {
   printf "'"
@@ -150,6 +337,8 @@ for a in "$@"; do
 done
 
 before=
+git_cd=
+git_wt=
 while [ $# -gt 0 ]; do
   a=$1
   shift
@@ -158,10 +347,29 @@ while [ $# -gt 0 ]; do
       if [ $# -eq 0 ]; then
         eval "exec \\"\\$real\\" $orig"
       fi
+      case $a in
+        -C)
+          # Each relative -C is taken from the directory the previous one moved to.
+          case $1 in
+            /*) git_cd=$1 ;;
+            *) git_cd=\${git_cd:+\$git_cd/}$1 ;;
+          esac
+          ;;
+        --work-tree) git_wt=$1 ;;
+      esac
       before="$before $(quote "$a") $(quote "$1")"
       shift
       ;;
     -C*|--git-dir=*|--work-tree=*|--namespace=*|--config-env=*|--exec-path=*)
+      case $a in
+        -C*)
+          case \${a#-C} in
+            /*) git_cd=\${a#-C} ;;
+            *) git_cd=\${git_cd:+\$git_cd/}\${a#-C} ;;
+          esac
+          ;;
+        --work-tree=*) git_wt=\${a#--work-tree=} ;;
+      esac
       before="$before $(quote "$a")"
       ;;
     --paginate|--no-pager|--bare|--no-replace-objects|--literal-pathspecs|--glob-pathspecs|--noglob-pathspecs|--icase-pathspecs|-p|-P|--no-optional-locks)
@@ -192,6 +400,93 @@ while [ $# -gt 0 ]; do
         fi
         rest="$rest $(quote "$x")"
       done
+      # git diff compares two paths on disk when --no-index is set, and also when that flag is
+      # omitted and a path is outside the work tree (or there is no work tree). git diff is on
+      # the starter allowlist, so that read would print any file the process can open.
+      if [ "$a" = diff ]; then
+        base=$(pwd)
+        if [ -n "$git_cd" ]; then
+          case $git_cd in
+            /*) base=$git_cd ;;
+            *) base=$(pwd)/$git_cd ;;
+          esac
+        fi
+        if [ -d "$base" ]; then
+          base=$(cd "$base" && pwd -P)
+        fi
+        root=
+        if [ -n "$git_wt" ]; then
+          case $git_wt in
+            /*) root=$git_wt ;;
+            *) root=$base/$git_wt ;;
+          esac
+          if [ -d "$root" ]; then
+            root=$(cd "$root" && pwd -P)
+          fi
+        else
+          dir=$base
+          while [ -n "$dir" ]; do
+            if [ -e "$dir/.git" ]; then
+              root=$dir
+              break
+            fi
+            [ "$dir" = / ] && break
+            next=\${dir%/*}
+            [ -n "$next" ] || next=/
+            [ "$next" = "$dir" ] && break
+            dir=$next
+          done
+        fi
+        paths=
+        # After a real --end-of-options every word is a path, -S included; one swallowed as an
+        # option's value looks the same, so from there on every word that exists is checked.
+        ended=
+        value=
+        for x in "$@"; do
+          if [ -n "$value" ]; then
+            value=
+            continue
+          fi
+          if [ -z "$paths" ] && [ "$x" = -- ]; then
+            paths=1
+            continue
+          fi
+          if [ -z "$paths" ]; then
+            case $x in
+              --no-index|--no-index=*)
+                echo "git: --no-index is not allowed here, since it reads files that are not part of the repository" >&2
+                exit 2
+                ;;
+              --end-of-options)
+                ended=1
+                continue
+                ;;
+            esac
+          fi
+          if [ -z "$paths" ] && [ -z "$ended" ]; then
+            case $x in
+              -S|-G|-O|-I|-l|--src-prefix|--dst-prefix|--line-prefix|--output|--output-indicator-new|--output-indicator-old|--output-indicator-context|--find-object|--diff-filter|--anchored|--ignore-matching-lines|--word-diff-regex|--color-moved-ws|--ws-error-highlight|--diff-algorithm|--inter-hunk-context|--stat-width|--stat-name-width|--stat-graph-width|--stat-count|--rotate-to|--skip-to)
+                # The next word is this option's value, not a path (see DIFF_TAKES_VALUE)
+                value=1
+                continue
+                ;;
+              -*)
+                continue
+                ;;
+            esac
+          fi
+          case $x in
+            /*) cand=$x ;;
+            *) cand=$base/$x ;;
+          esac
+          got=$(phys "$cand")
+          [ -n "$got" ] || continue
+          if [ -z "$root" ] || { [ "$got" != "$root" ] && case $got in "$root"/*) false ;; *) true ;; esac; }; then
+            echo "git: diff cannot read $x, which is outside this repository" >&2
+            exit 2
+          fi
+        done
+      fi
       eval "exec \\"\\$real\\" $before $(quote "$a") --no-textconv --no-ext-diff $rest"
       ;;
     *)
@@ -321,6 +616,14 @@ export function runGitShim(argv: readonly string[] = process.argv.slice(2)): voi
       ? "it writes a file"
       : "it runs a program named in the repository's config";
     process.stderr.write(`git: ${refused} is not allowed here, since ${why}\n`);
+    process.exit(2);
+  }
+  const outside = diffOutsideArg(argv, process.cwd());
+  if (outside) {
+    const why = outside === "--no-index" || outside.startsWith("--no-index=")
+      ? `${outside} is not allowed here, since it reads files that are not part of the repository`
+      : `diff cannot read ${outside}, which is outside this repository`;
+    process.stderr.write(`git: ${why}\n`);
     process.exit(2);
   }
   const real = findRealGit();

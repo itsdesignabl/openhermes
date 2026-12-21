@@ -57,9 +57,18 @@ test("diff commands are told not to run a repository program, and other commands
     ["diff", "--ext-diff"],
     ["--no-pager", "show", "--textco", "HEAD"],
     ["diff", "--ext-d"],
-    // ...but not as path names, nor options that only start the same way
-    ["log", "-p", "--", "--textconv"],
+    // `--end-of-options` can be the previous option's value, so the following word is still an option.
+    ["log", "-p", "-1", "--src-prefix", "--end-of-options", "--textconv"],
+    ["diff", "--dst-prefix", "--end-of-options", "--ext-diff"],
+    ["diff", "--output", "--end-of-options", "--ext-diff"],
+    ["log", "-p", "-1", "--line-prefix", "--end-of-options", "--textc"],
+    ["log", "-S", "--end-of-options", "--textconv"],
+    // A real `--end-of-options` makes the next word a path, but the same command with a value-taking
+    // option in front of it does not. The word is refused either way; a path of that name goes after `--`.
     ["diff", "--end-of-options", "--ext-diff"],
+    // ...but not as path names after `--`, nor options that only start the same way
+    ["log", "-p", "--", "--textconv"],
+    ["diff", "--end-of-options", "--", "--ext-diff"],
     ["diff", "--text", "--extended-regexp"],
     ["status", "--textconv"],
   ];
@@ -69,7 +78,9 @@ test("diff commands are told not to run a repository program, and other commands
   assert.deepEqual(rewriteGitArgs(["log", "-p"]), ["log", "--no-textconv", "--no-ext-diff", "-p"]);
   assert.deepEqual(rewriteGitArgs(["status"]), ["status"]);
   assert.equal(refusedGitArg(["log", "-p", "--textconv"]), "--textconv");
+  assert.equal(refusedGitArg(["log", "-p", "-1", "--src-prefix", "--end-of-options", "--textconv"]), "--textconv");
   assert.equal(refusedGitArg(["diff", "--", "--ext-diff"]), null);
+  assert.equal(refusedGitArg(["diff", "--end-of-options", "--", "--ext-diff"]), null);
   assert.equal(refusedGitArg(["status", "--ext-diff"]), null);
 });
 
@@ -139,8 +150,22 @@ test("git log does not run a textconv from the repository, and git diff still sh
     assert.match(diff.output, /\+dirty/);
     assert.doesNotMatch(diff.output, /external diff died/);
 
+    // A real end-of-options marker, not sitting in an option's value, still limits the diff to that path.
+    const ended = await backend.run("git diff --end-of-options -- file.txt", 30);
+    assert.equal(ended.code, 0, ended.output);
+    assert.equal(fs.existsSync(proof), false, "git diff --end-of-options ran the repository textconv");
+    assert.match(ended.output, /\+dirty/);
+
     // The allowlist matches the start of a command, so a later option must not turn the program back on.
-    for (const command of ["git log -p -1 --textconv", "git diff --ext-diff", "git diff --textconv -- file.txt"]) {
+    // `--src-prefix` takes the next word, so `--end-of-options` there is a prefix and `--textconv` is still a flag.
+    for (const command of [
+      "git log -p -1 --textconv",
+      "git diff --ext-diff",
+      "git diff --textconv -- file.txt",
+      "git log -p -1 --src-prefix --end-of-options --textconv",
+      "git diff --dst-prefix --end-of-options --ext-diff",
+      "git log -p -1 --output --end-of-options --textconv",
+    ]) {
       const refused = await backend.run(command, 30);
       assert.equal(refused.code, 2, `${command}: ${refused.output}`);
       assert.match(refused.output, /is not allowed here/);

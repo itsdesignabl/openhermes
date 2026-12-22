@@ -10,10 +10,15 @@ import type { Home } from "../kernel/home.js";
  * run with no approval. `--no-textconv` and `--no-ext-diff` keep Git's own diff.
  * `git diff` also compares two paths on disk, with or without `--no-index`, and would print a file
  * outside the repository. That read is refused.
+ * Git walks up from the workspace to find `.git`. `git status`, `git log` and `git diff` are on the
+ * starter allowlist, so a repository in a parent folder would print files the file tools refuse.
  * `--output` is refused on these commands too: it writes a file, and `git log --output=.git/config`
  * can plant a `filter.<name>.clean` that the next allowlisted `git diff` then runs.
  */
 const DIFF_COMMANDS = new Set(["diff", "log", "show", "format-patch", "range-diff"]);
+
+/** Commands that read whichever repository Git finds from the directory they start in. */
+const REPO_READS = new Set(["status", ...DIFF_COMMANDS]);
 
 /** Global options that take the next argument. */
 const TAKES_VALUE = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"]);
@@ -156,14 +161,11 @@ function workTree(start: string, explicit: string | null): string | null {
   }
 }
 
-/**
- * The argument that would make `git diff` read a path outside the repository, or null.
- * `git diff` is on the starter allowlist. Git compares two paths on disk when `--no-index` is set,
- * and also when that flag is omitted and the command is not in a work tree, or one of the two paths
- * is outside it. The file tools refuse a path outside the home folder; this read would not.
- * A path that does not exist is left alone: Git cannot print it.
- */
-export function diffOutsideArg(args: readonly string[], cwd: string): string | null {
+/** Where a git command starts, after `-C` and `--work-tree`, and the subcommand it runs. */
+function gitInvocation(
+  args: readonly string[],
+  cwd: string,
+): { start: string; explicit: string | null; command: string | undefined; index: number } | null {
   let start = cwd;
   let explicit: string | null = null;
   let i = 0;
@@ -200,16 +202,50 @@ export function diffOutsideArg(args: readonly string[], cwd: string): string | n
     if (STANDALONE.has(a)) continue;
     break;
   }
-  if (args[i] !== "diff") return null;
+  return { start, explicit, command: args[i], index: i };
+}
 
-  const root = workTree(start, explicit);
+/**
+ * The work tree of a repository that is not inside `cwd`, or null.
+ * `git status`, `git log` and `git diff` are on the starter allowlist and start in the workspace.
+ * Git walks up to find `.git`, so a checkout in a parent folder (a home-directory repository, for
+ * one) would print that repository's files with no approval. The file tools refuse a path outside
+ * the home folder; this read would not. A repository in the workspace, or in a folder inside it,
+ * is left alone.
+ */
+export function repoOutsideStart(args: readonly string[], cwd: string): string | null {
+  const parsed = gitInvocation(args, cwd);
+  if (!parsed?.command || !REPO_READS.has(parsed.command)) return null;
+  let here: string;
+  try {
+    here = fs.realpathSync(cwd);
+  } catch {
+    return null;
+  }
+  const root = workTree(parsed.start, parsed.explicit);
+  if (!root || insideRoot(root, here)) return null;
+  return root;
+}
+
+/**
+ * The argument that would make `git diff` read a path outside the repository, or null.
+ * `git diff` is on the starter allowlist. Git compares two paths on disk when `--no-index` is set,
+ * and also when that flag is omitted and the command is not in a work tree, or one of the two paths
+ * is outside it. The file tools refuse a path outside the home folder; this read would not.
+ * A path that does not exist is left alone: Git cannot print it.
+ */
+export function diffOutsideArg(args: readonly string[], cwd: string): string | null {
+  const parsed = gitInvocation(args, cwd);
+  if (!parsed || parsed.command !== "diff") return null;
+  const start = parsed.start;
+  const root = workTree(start, parsed.explicit);
   let paths = false;
   // After a real `--end-of-options` Git reads every word as a path, `-S` or `-x/file` included. One
   // swallowed as an option's value looks the same here, so from that word on nothing is skipped as
   // an option or a value: every word that exists is checked.
   let ended = false;
   let value = false;
-  for (const a of args.slice(i + 1)) {
+  for (const a of args.slice(parsed.index + 1)) {
     if (value) {
       value = false;
       continue;
@@ -336,6 +372,62 @@ for a in "$@"; do
   orig="$orig $(quote "$a")"
 done
 
+# The directory this command started in. A repository whose work tree is not inside it is refused:
+# git status, git log and git diff are allowlisted and start in the workspace, and Git would
+# otherwise walk up into a parent checkout and print files the file tools cannot read.
+start_dir=$(pwd)
+if [ -d "$start_dir" ]; then
+  start_dir=$(cd "$start_dir" && pwd -P)
+fi
+
+# Work tree Git would use from this command, or empty. Sets root.
+find_root() {
+  base=$(pwd)
+  if [ -n "$git_cd" ]; then
+    case $git_cd in
+      /*) base=$git_cd ;;
+      *) base=$(pwd)/$git_cd ;;
+    esac
+  fi
+  if [ -d "$base" ]; then
+    base=$(cd "$base" && pwd -P)
+  fi
+  root=
+  if [ -n "$git_wt" ]; then
+    case $git_wt in
+      /*) root=$git_wt ;;
+      *) root=$base/$git_wt ;;
+    esac
+    if [ -d "$root" ]; then
+      root=$(cd "$root" && pwd -P)
+    fi
+  else
+    dir=$base
+    while [ -n "$dir" ]; do
+      if [ -e "$dir/.git" ]; then
+        root=$dir
+        break
+      fi
+      [ "$dir" = / ] && break
+      next=\${dir%/*}
+      [ -n "$next" ] || next=/
+      [ "$next" = "$dir" ] && break
+      dir=$next
+    done
+  fi
+}
+
+refuse_outside_repo() {
+  find_root
+  [ -n "$root" ] || return 0
+  [ "$root" = "$start_dir" ] && return 0
+  case $root in
+    "$start_dir"/*) return 0 ;;
+  esac
+  echo "git: this repository is outside the current folder" >&2
+  exit 2
+}
+
 before=
 git_cd=
 git_wt=
@@ -375,6 +467,10 @@ while [ $# -gt 0 ]; do
     --paginate|--no-pager|--bare|--no-replace-objects|--literal-pathspecs|--glob-pathspecs|--noglob-pathspecs|--icase-pathspecs|-p|-P|--no-optional-locks)
       before="$before $(quote "$a")"
       ;;
+    status)
+      refuse_outside_repo
+      eval "exec \\"\\$real\\" $orig"
+      ;;
     diff|log|show|format-patch|range-diff)
       # A later --textconv or --ext-diff would undo the flags added here, so those are refused
       # (with the longer abbreviations a newer Git might accept). --output writes a file, including
@@ -400,43 +496,12 @@ while [ $# -gt 0 ]; do
         fi
         rest="$rest $(quote "$x")"
       done
+      refuse_outside_repo
       # git diff compares two paths on disk when --no-index is set, and also when that flag is
       # omitted and a path is outside the work tree (or there is no work tree). git diff is on
       # the starter allowlist, so that read would print any file the process can open.
       if [ "$a" = diff ]; then
-        base=$(pwd)
-        if [ -n "$git_cd" ]; then
-          case $git_cd in
-            /*) base=$git_cd ;;
-            *) base=$(pwd)/$git_cd ;;
-          esac
-        fi
-        if [ -d "$base" ]; then
-          base=$(cd "$base" && pwd -P)
-        fi
-        root=
-        if [ -n "$git_wt" ]; then
-          case $git_wt in
-            /*) root=$git_wt ;;
-            *) root=$base/$git_wt ;;
-          esac
-          if [ -d "$root" ]; then
-            root=$(cd "$root" && pwd -P)
-          fi
-        else
-          dir=$base
-          while [ -n "$dir" ]; do
-            if [ -e "$dir/.git" ]; then
-              root=$dir
-              break
-            fi
-            [ "$dir" = / ] && break
-            next=\${dir%/*}
-            [ -n "$next" ] || next=/
-            [ "$next" = "$dir" ] && break
-            dir=$next
-          done
-        fi
+        find_root
         paths=
         # After a real --end-of-options every word is a path, -S included; one swallowed as an
         # option's value looks the same, so from there on every word that exists is checked.
@@ -616,6 +681,10 @@ export function runGitShim(argv: readonly string[] = process.argv.slice(2)): voi
       ? "it writes a file"
       : "it runs a program named in the repository's config";
     process.stderr.write(`git: ${refused} is not allowed here, since ${why}\n`);
+    process.exit(2);
+  }
+  if (repoOutsideStart(argv, process.cwd())) {
+    process.stderr.write("git: this repository is outside the current folder\n");
     process.exit(2);
   }
   const outside = diffOutsideArg(argv, process.cwd());

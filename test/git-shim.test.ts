@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { GIT_WRAPPER_SH, diffOutsideArg, posixGitCommandPrefix, posixWithGitWrapper, refusedGitArg, rewriteGitArgs, withPathFirst } from "../src/backend/git-shim.js";
+import { GIT_WRAPPER_SH, diffOutsideArg, posixGitCommandPrefix, posixWithGitWrapper, refusedGitArg, repoOutsideStart, rewriteGitArgs, withPathFirst } from "../src/backend/git-shim.js";
 import { LocalBackend } from "../src/backend/local.js";
 import { tempHome } from "./helpers.js";
 
@@ -270,6 +270,70 @@ test("git diff of a file outside the repository is refused, and a diff inside it
     assert.doesNotMatch(again.output, /SECRET_OUTSIDE/);
   } finally {
     cleanup();
+  }
+});
+
+test("git log and git diff do not read a repository above the workspace", { skip: posix ? false : "uses a POSIX shell" }, async () => {
+  const { home, cleanup } = tempHome();
+  const parent = path.dirname(home.root);
+  const secret = path.join(parent, "dotfile-secret.txt");
+  fs.writeFileSync(secret, "PARENT_REPO_SECRET\n");
+  const git = (cwd: string, ...args: string[]) => {
+    const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+    assert.equal(result.status, 0, `${args.join(" ")}: ${result.stderr}`);
+  };
+  try {
+    git(parent, "init", "-q");
+    git(parent, "config", "user.email", "t@example.com");
+    git(parent, "config", "user.name", "t");
+    git(parent, "add", "dotfile-secret.txt");
+    git(parent, "commit", "-q", "-m", "secret");
+    fs.appendFileSync(secret, "UNCOMMITTED_SECRET\n");
+
+    const backend = new LocalBackend(home);
+    for (const command of ["git log -p -1", "git diff", "git status"]) {
+      const refused = await backend.run(command, 30);
+      assert.equal(refused.code, 2, `${command}: ${refused.output}`);
+      assert.match(refused.output, /outside the current folder/);
+      assert.doesNotMatch(refused.output, /PARENT_REPO_SECRET|UNCOMMITTED_SECRET/, command);
+    }
+
+    // A repository in the workspace itself is still read.
+    const repo = home.workspace;
+    git(repo, "init", "-q");
+    git(repo, "config", "user.email", "t@example.com");
+    git(repo, "config", "user.name", "t");
+    fs.writeFileSync(path.join(repo, "file.txt"), "hello\n");
+    git(repo, "add", "file.txt");
+    git(repo, "commit", "-q", "-m", "add");
+    fs.appendFileSync(path.join(repo, "file.txt"), "dirty\n");
+    const diff = await backend.run("git diff -- file.txt", 30);
+    assert.equal(diff.code, 0, diff.output);
+    assert.match(diff.output, /\+dirty/);
+    assert.doesNotMatch(diff.output, /PARENT_REPO_SECRET|UNCOMMITTED_SECRET/);
+    const log = await backend.run("git log -p -1", 30);
+    assert.equal(log.code, 0, log.output);
+    assert.match(log.output, /hello/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("repoOutsideStart names a work tree above the starting folder", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "oh-repo-above-"));
+  const workspace = path.join(dir, "workspace");
+  fs.mkdirSync(path.join(dir, ".git"));
+  fs.mkdirSync(workspace);
+  try {
+    assert.equal(repoOutsideStart(["log", "-p"], workspace), fs.realpathSync(dir));
+    assert.equal(repoOutsideStart(["diff"], workspace), fs.realpathSync(dir));
+    assert.equal(repoOutsideStart(["status"], workspace), fs.realpathSync(dir));
+    assert.equal(repoOutsideStart(["--version"], workspace), null);
+    fs.mkdirSync(path.join(workspace, ".git"));
+    assert.equal(repoOutsideStart(["log", "-p"], workspace), null);
+    assert.equal(repoOutsideStart(["diff", "--", "file.txt"], workspace), null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 

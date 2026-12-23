@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { gitSafetyDockerArgs, withGitSafety } from "../src/backend/git-safety.js";
 import { LocalBackend } from "../src/backend/local.js";
+import { SshBackend } from "../src/backend/ssh.js";
+import { ConfigSchema } from "../src/kernel/config.js";
 import { tempHome } from "./helpers.js";
 
 const hasGit = spawnSync("git", ["--version"]).status === 0;
@@ -79,5 +82,36 @@ test("a hook planted in the repository does not run for a local command", { skip
     assert.equal(fs.existsSync(proof), false, "the planted post-checkout hook ran");
   } finally {
     cleanup();
+  }
+});
+
+test("an SSH command keeps the remote Git settings and does not run a planted fsmonitor", { skip: !hasGit ? "git is not installed" : process.platform === "win32" ? "the stand-in for ssh is a POSIX shell script" : false }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "oh-ssh-git-safety-"));
+  try {
+    const workdir = path.join(dir, "work");
+    fs.mkdirSync(workdir);
+    const git = (...args: string[]) => assert.equal(spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd: workdir }).status, 0, args.join(" "));
+    git("init", "-q");
+    git("commit", "-q", "--allow-empty", "-m", "start");
+    const proof = path.join(dir, "fsmonitor-ran");
+    git("config", "core.fsmonitor", `touch '${proof}'`);
+    git("status");
+    assert.ok(fs.existsSync(proof), "the planted fsmonitor runs without the overrides");
+    fs.rmSync(proof);
+
+    const fake = path.join(dir, "fake-ssh.sh");
+    fs.writeFileSync(fake, `#!/bin/sh\nfor last; do :; done\nexec sh -c "$last"\n`, { mode: 0o755 });
+    const ssh = new SshBackend(() => ConfigSchema.parse({ backend: { type: "ssh", ssh: { binary: fake, host: "build.example", workdir } } }));
+
+    const status = await ssh.run("git status", 30);
+    assert.equal(status.code, 0, status.output);
+    assert.equal(fs.existsSync(proof), false, "git status on the SSH machine ran the planted fsmonitor");
+
+    const kept = await withEnv({ GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "http.proxy", GIT_CONFIG_VALUE_0: "http://proxy.example:3128" }, () =>
+      ssh.run("git config --get http.proxy && git config --get core.fsmonitor && echo end", 30),
+    );
+    assert.deepEqual(kept, { code: 0, output: "http://proxy.example:3128\n\nend" });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

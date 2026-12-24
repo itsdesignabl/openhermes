@@ -35,6 +35,12 @@ const STANDALONE = new Set([
 
 /** The index of the diff command in `args`, or -1 when the arguments are passed through unchanged. */
 function diffCommandIndex(args: readonly string[]): number {
+  const i = subcommandIndex(args);
+  return i >= 0 && DIFF_COMMANDS.has(args[i]!) ? i : -1;
+}
+
+/** The index of the git subcommand, or -1 when a global option is missing its value or there is none. */
+function subcommandIndex(args: readonly string[]): number {
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
     if (TAKES_VALUE.has(a)) {
@@ -53,9 +59,52 @@ function diffCommandIndex(args: readonly string[]): number {
       continue;
     }
     if (STANDALONE.has(a)) continue;
-    return DIFF_COMMANDS.has(a) ? i : -1;
+    return i;
   }
   return -1;
+}
+
+/**
+ * Filter programs Git LFS installs. `git status` and `git diff` run `filter.<name>.clean` (and
+ * `.process`) from the repository config, and those two commands are on the starter allowlist.
+ * Any other program there would run with no approval.
+ */
+const LFS_FILTER_PROGRAMS = new Set([
+  "git-lfs clean -- %f",
+  "git-lfs smudge -- %f",
+  "git-lfs smudge --skip -- %f",
+  "git-lfs filter-process",
+  "git-lfs filter-process --skip",
+]);
+
+const FILTER_PROGRAM_KEY = /^filter\..+\.(clean|smudge|process)$/;
+
+/**
+ * The `filter.<name>.clean`, `.smudge` or `.process` key that would run a program other than Git LFS
+ * during `git status` or `git diff`, or null. Other subcommands are left alone: `git log` reads
+ * committed blobs and does not run the clean filter.
+ */
+export function unsafeGitFilter(args: readonly string[], cwd: string, git = "git"): string | null {
+  const i = subcommandIndex(args);
+  if (i < 0) return null;
+  const command = args[i]!;
+  if (command !== "status" && command !== "diff") return null;
+  const listed = spawnSync(git, [...args.slice(0, i), "config", "--get-regexp", "^filter\\..*\\.(clean|smudge|process)$"], {
+    cwd,
+    encoding: "utf8",
+  });
+  // Exit 1 is "no match". Any other failure is left to the command itself.
+  if (listed.status !== 0 || !listed.stdout) return null;
+  for (const line of listed.stdout.split("\n")) {
+    if (!line) continue;
+    const space = line.indexOf(" ");
+    const key = space < 0 ? line : line.slice(0, space);
+    const value = space < 0 ? "" : line.slice(space + 1);
+    if (!FILTER_PROGRAM_KEY.test(key)) continue;
+    if (value === "" || LFS_FILTER_PROGRAMS.has(value)) continue;
+    return key;
+  }
+  return null;
 }
 
 /**
@@ -331,6 +380,33 @@ quote() {
   printf "'"
 }
 
+# git status and git diff run filter.<name>.clean from the repository. Those commands are
+# on the starter allowlist, so a program named there would run with no approval. Git LFS
+# uses those keys for its own programs; any other program is refused.
+check_filters() {
+  filters=$(eval "\"\${real}\" \$before config --get-regexp '^filter\\..*\\.(clean|smudge|process)$'" 2>/dev/null || true)
+  printf '%s\n' "\$filters" > "\$here/oh-filters"
+  while IFS= read -r line || [ -n "\$line" ]; do
+    [ -n "\$line" ] || continue
+    key=\${line%% *}
+    val=\${line#"\$key"}
+    val=\${val# }
+    case \$key in
+      filter.*.clean|filter.*.smudge|filter.*.process) ;;
+      *) continue ;;
+    esac
+    case \$val in
+      ""|"git-lfs clean -- %f"|"git-lfs smudge -- %f"|"git-lfs smudge --skip -- %f"|"git-lfs filter-process"|"git-lfs filter-process --skip") ;;
+      *)
+        rm -f "\$here/oh-filters"
+        echo "git: \$key is not allowed here, since it runs a program named in the repository's config" >&2
+        exit 2
+        ;;
+    esac
+  done < "\$here/oh-filters"
+  rm -f "\$here/oh-filters"
+}
+
 orig=
 for a in "$@"; do
   orig="$orig $(quote "$a")"
@@ -375,6 +451,10 @@ while [ $# -gt 0 ]; do
     --paginate|--no-pager|--bare|--no-replace-objects|--literal-pathspecs|--glob-pathspecs|--noglob-pathspecs|--icase-pathspecs|-p|-P|--no-optional-locks)
       before="$before $(quote "$a")"
       ;;
+    status)
+      check_filters
+      eval "exec \\"\\$real\\" $orig"
+      ;;
     diff|log|show|format-patch|range-diff)
       # A later --textconv or --ext-diff would undo the flags added here, so those are refused
       # (with the longer abbreviations a newer Git might accept). --output writes a file, including
@@ -404,6 +484,7 @@ while [ $# -gt 0 ]; do
       # omitted and a path is outside the work tree (or there is no work tree). git diff is on
       # the starter allowlist, so that read would print any file the process can open.
       if [ "$a" = diff ]; then
+        check_filters
         base=$(pwd)
         if [ -n "$git_cd" ]; then
           case $git_cd in
@@ -630,6 +711,11 @@ export function runGitShim(argv: readonly string[] = process.argv.slice(2)): voi
   if (!real) {
     process.stderr.write("git: command not found\n");
     process.exit(127);
+  }
+  const filter = unsafeGitFilter(argv, process.cwd(), real);
+  if (filter) {
+    process.stderr.write(`git: ${filter} is not allowed here, since it runs a program named in the repository's config\n`);
+    process.exit(2);
   }
   const result = spawnSync(real, rewriteGitArgs(argv), { stdio: "inherit", windowsHide: true });
   if (result.error) {

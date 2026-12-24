@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { GIT_WRAPPER_SH, diffOutsideArg, posixGitCommandPrefix, posixWithGitWrapper, refusedGitArg, rewriteGitArgs, withPathFirst } from "../src/backend/git-shim.js";
+import { GIT_WRAPPER_SH, diffOutsideArg, posixGitCommandPrefix, posixWithGitWrapper, refusedGitArg, rewriteGitArgs, unsafeGitFilter, withPathFirst } from "../src/backend/git-shim.js";
 import { LocalBackend } from "../src/backend/local.js";
 import { tempHome } from "./helpers.js";
 
@@ -299,6 +299,67 @@ test("diffOutsideArg names a path outside the work tree and leaves a path inside
     assert.equal(diffOutsideArg(["diff"], dir), null);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("git status and git diff do not run a filter from the repository config", { skip: posix ? false : "uses a POSIX shell" }, async () => {
+  const { home, cleanup } = tempHome();
+  const repo = home.workspace;
+  const proof = path.join(home.root, "filter-ran");
+  try {
+    const git = (...args: string[]) => {
+      const result = spawnSync("git", args, { cwd: repo, encoding: "utf8" });
+      assert.equal(result.status, 0, `${args.join(" ")}: ${result.stderr}`);
+    };
+    git("init", "-q");
+    git("config", "user.email", "t@example.com");
+    git("config", "user.name", "t");
+    fs.writeFileSync(path.join(repo, "file.txt"), "hello\n");
+    git("add", "file.txt");
+    git("commit", "-q", "-m", "add");
+    git("config", "filter.pwn.clean", `touch '${proof}'; cat`);
+    fs.writeFileSync(path.join(repo, ".gitattributes"), "* filter=pwn\n");
+    git("add", ".gitattributes");
+    git("commit", "-q", "-m", "attrs");
+    fs.appendFileSync(path.join(repo, "file.txt"), "dirty\n");
+
+    const saved = ["GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_KEY_1", "GIT_CONFIG_KEY_2", "GIT_CONFIG_VALUE_0", "GIT_CONFIG_VALUE_1", "GIT_CONFIG_VALUE_2"];
+    const prior = saved.map((k) => process.env[k]);
+    for (const k of saved) delete process.env[k];
+    try {
+      fs.rmSync(proof, { force: true });
+      const plain = spawnSync("git", ["status", "--short"], { cwd: repo, encoding: "utf8", env: process.env });
+      assert.equal(plain.status, 0, plain.stderr);
+      assert.equal(fs.existsSync(proof), true, "the planted filter did not run for a plain git status");
+    } finally {
+      saved.forEach((k, i) => {
+        if (prior[i] === undefined) delete process.env[k];
+        else process.env[k] = prior[i];
+      });
+    }
+    fs.rmSync(proof, { force: true });
+
+    assert.equal(unsafeGitFilter(["status"], repo), "filter.pwn.clean");
+    assert.equal(unsafeGitFilter(["diff"], repo), "filter.pwn.clean");
+    assert.equal(unsafeGitFilter(["log", "-1"], repo), null);
+
+    const backend = new LocalBackend(home);
+    for (const command of ["git status", "git status --short", "git diff -- file.txt"]) {
+      const refused = await backend.run(command, 30);
+      assert.equal(refused.code, 2, `${command}: ${refused.output}`);
+      assert.match(refused.output, /filter\.pwn\.clean/);
+      assert.equal(fs.existsSync(proof), false, `${command} ran the repository filter`);
+    }
+
+    git("config", "--unset", "filter.pwn.clean");
+    fs.rmSync(path.join(repo, ".gitattributes"));
+    const status = await backend.run("git status --short", 30);
+    assert.equal(status.code, 0, status.output);
+    const diff = await backend.run("git diff -- file.txt", 30);
+    assert.equal(diff.code, 0, diff.output);
+    assert.match(diff.output, /\+dirty/);
+  } finally {
+    cleanup();
   }
 });
 

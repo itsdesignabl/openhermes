@@ -10,10 +10,16 @@ import type { Home } from "../kernel/home.js";
  * run with no approval. `--no-textconv` and `--no-ext-diff` keep Git's own diff.
  * `git diff` also compares two paths on disk, with or without `--no-index`, and would print a file
  * outside the repository. That read is refused.
+ * `git status`, `git log` and `git diff` read whichever work tree and git dir Git resolves. A
+ * `core.worktree` outside the starting folder, or a `.git` file that points at another repository,
+ * would print files the file tools refuse. Those commands are refused when either path is outside.
  * `--output` is refused on these commands too: it writes a file, and `git log --output=.git/config`
  * can plant a `filter.<name>.clean` that the next allowlisted `git diff` then runs.
  */
 const DIFF_COMMANDS = new Set(["diff", "log", "show", "format-patch", "range-diff"]);
+
+/** Commands that read whichever repository Git finds from the directory they start in. */
+const REPO_READS = new Set(["status", ...DIFF_COMMANDS]);
 
 /** Global options that take the next argument. */
 const TAKES_VALUE = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"]);
@@ -33,8 +39,8 @@ const STANDALONE = new Set([
   "--no-optional-locks",
 ]);
 
-/** The index of the diff command in `args`, or -1 when the arguments are passed through unchanged. */
-function diffCommandIndex(args: readonly string[]): number {
+/** The index of `command` in `args` when it is one of `commands`, or -1. */
+function commandIndex(args: readonly string[], commands: ReadonlySet<string>): number {
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
     if (TAKES_VALUE.has(a)) {
@@ -53,9 +59,14 @@ function diffCommandIndex(args: readonly string[]): number {
       continue;
     }
     if (STANDALONE.has(a)) continue;
-    return DIFF_COMMANDS.has(a) ? i : -1;
+    return commands.has(a) ? i : -1;
   }
   return -1;
+}
+
+/** The index of the diff command in `args`, or -1 when the arguments are passed through unchanged. */
+function diffCommandIndex(args: readonly string[]): number {
+  return commandIndex(args, DIFF_COMMANDS);
 }
 
 /**
@@ -130,6 +141,53 @@ function physical(p: string): string | null {
   } catch {
     return null;
   }
+}
+
+function realPathOr(p: string): string {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+/**
+ * A work tree or git dir Git would use that is not inside `cwd`, or null.
+ * `git status`, `git log` and `git diff` are on the starter allowlist and start in the workspace.
+ * Git still honours `core.worktree` and a `.git` file, so a checkout whose files or objects live
+ * elsewhere would print those files with no approval. A repository whose work tree and git dir
+ * are the starting folder, or inside it, is left alone. When Git finds no repository, this is
+ * null: `git diff` of two paths is checked separately.
+ */
+export function repoEscapesStart(args: readonly string[], cwd: string, realGit: string | null = findRealGit()): string | null {
+  const i = commandIndex(args, REPO_READS);
+  if (i < 0 || !realGit) return null;
+  let here: string;
+  try {
+    here = fs.realpathSync(cwd);
+  } catch {
+    return null;
+  }
+  const prefix = args.slice(0, i);
+  const ask = (flag: string): string | null => {
+    const result = spawnSync(realGit, [...prefix, "rev-parse", flag], {
+      cwd,
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    if (result.status !== 0) return null;
+    const text = result.stdout.trim();
+    return text || null;
+  };
+  const candidates = [ask("--show-toplevel"), ask("--absolute-git-dir") ?? ask("--git-dir")];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const resolved = realPathOr(path.resolve(cwd, candidate));
+    // A real work tree or git dir exists. Anything else is not a path Git would read.
+    if (!fs.existsSync(resolved)) continue;
+    if (!insideRoot(resolved, here)) return resolved;
+  }
+  return null;
 }
 
 /** The work tree Git would use, or null when this directory is not inside one. */
@@ -336,6 +394,53 @@ for a in "$@"; do
   orig="$orig $(quote "$a")"
 done
 
+# The directory this command started in. status, log and diff are allowlisted and start in the
+# workspace. Git would otherwise follow core.worktree or a .git file and print files outside it.
+start_dir=$(pwd)
+if [ -d "$start_dir" ]; then
+  start_dir=$(cd "$start_dir" && pwd -P)
+fi
+
+abs_repo_path() {
+  p=$1
+  [ -n "$p" ] || return 0
+  case $p in
+    /*) ;;
+    *) p=$(pwd)/$p ;;
+  esac
+  if [ -d "$p" ]; then
+    (cd "$p" && pwd -P)
+    return 0
+  fi
+  phys "$p"
+}
+
+refuse_escaped_repo() {
+  wt=
+  gd=
+  eval "wt=\\"\\$(\\"\\$real\\" $before rev-parse --show-toplevel 2>/dev/null)\\"" || true
+  eval "gd=\\"\\$(\\"\\$real\\" $before rev-parse --absolute-git-dir 2>/dev/null)\\"" || true
+  if [ -z "$gd" ]; then
+    eval "gd=\\"\\$(\\"\\$real\\" $before rev-parse --git-dir 2>/dev/null)\\"" || true
+  fi
+  for p in "$wt" "$gd"; do
+    [ -n "$p" ] || continue
+    got=$(abs_repo_path "$p")
+    [ -n "$got" ] || got=$p
+    # A real work tree or git dir exists. Anything else is not a path Git would read.
+    [ -e "$got" ] || continue
+    if [ "$got" != "$start_dir" ]; then
+      case $got in
+        "$start_dir"/*) ;;
+        *)
+          echo "git: this repository is outside the current folder" >&2
+          exit 2
+          ;;
+      esac
+    fi
+  done
+}
+
 before=
 git_cd=
 git_wt=
@@ -375,6 +480,10 @@ while [ $# -gt 0 ]; do
     --paginate|--no-pager|--bare|--no-replace-objects|--literal-pathspecs|--glob-pathspecs|--noglob-pathspecs|--icase-pathspecs|-p|-P|--no-optional-locks)
       before="$before $(quote "$a")"
       ;;
+    status)
+      refuse_escaped_repo
+      eval "exec \\"\\$real\\" $orig"
+      ;;
     diff|log|show|format-patch|range-diff)
       # A later --textconv or --ext-diff would undo the flags added here, so those are refused
       # (with the longer abbreviations a newer Git might accept). --output writes a file, including
@@ -400,6 +509,7 @@ while [ $# -gt 0 ]; do
         fi
         rest="$rest $(quote "$x")"
       done
+      refuse_escaped_repo
       # git diff compares two paths on disk when --no-index is set, and also when that flag is
       # omitted and a path is outside the work tree (or there is no work tree). git diff is on
       # the starter allowlist, so that read would print any file the process can open.
@@ -616,6 +726,11 @@ export function runGitShim(argv: readonly string[] = process.argv.slice(2)): voi
       ? "it writes a file"
       : "it runs a program named in the repository's config";
     process.stderr.write(`git: ${refused} is not allowed here, since ${why}\n`);
+    process.exit(2);
+  }
+  const escaped = repoEscapesStart(argv, process.cwd());
+  if (escaped) {
+    process.stderr.write("git: this repository is outside the current folder\n");
     process.exit(2);
   }
   const outside = diffOutsideArg(argv, process.cwd());

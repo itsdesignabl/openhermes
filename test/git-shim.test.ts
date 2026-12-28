@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { GIT_WRAPPER_SH, diffOutsideArg, posixGitCommandPrefix, posixWithGitWrapper, refusedGitArg, rewriteGitArgs, withPathFirst } from "../src/backend/git-shim.js";
+import { GIT_WRAPPER_SH, diffOutsideArg, posixGitCommandPrefix, posixWithGitWrapper, refusedGitArg, repoEscapesStart, rewriteGitArgs, withPathFirst } from "../src/backend/git-shim.js";
 import { LocalBackend } from "../src/backend/local.js";
 import { tempHome } from "./helpers.js";
 
@@ -270,6 +270,129 @@ test("git diff of a file outside the repository is refused, and a diff inside it
     assert.doesNotMatch(again.output, /SECRET_OUTSIDE/);
   } finally {
     cleanup();
+  }
+});
+
+test("git status, git log and git diff do not follow a work tree or git dir outside the workspace", { skip: posix ? false : "uses a POSIX shell" }, async () => {
+  const git = (cwd: string, ...args: string[]) => {
+    const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+    assert.equal(result.status, 0, `${args.join(" ")}: ${result.stderr}`);
+  };
+
+  // core.worktree points at a folder outside the home, so git diff would print that folder's files.
+  {
+    const { home, outside, cleanup } = tempHome();
+    try {
+      fs.writeFileSync(path.join(outside, "notes.txt"), "CORE_WORKTREE_SECRET\n");
+      const repo = home.workspace;
+      git(repo, "init", "-q");
+      git(repo, "config", "user.email", "t@example.com");
+      git(repo, "config", "user.name", "t");
+      fs.writeFileSync(path.join(repo, "notes.txt"), "placeholder\n");
+      git(repo, "add", "notes.txt");
+      git(repo, "commit", "-q", "-m", "notes");
+      git(repo, "config", "core.worktree", outside);
+
+      const plain = spawnSync("git", ["diff"], { cwd: repo, encoding: "utf8" });
+      assert.match(plain.stdout, /CORE_WORKTREE_SECRET/);
+
+      const backend = new LocalBackend(home);
+      for (const command of ["git diff", "git status", "git log -p -1"]) {
+        const refused = await backend.run(command, 30);
+        assert.equal(refused.code, 2, `${command}: ${refused.output}`);
+        assert.match(refused.output, /outside the current folder/);
+        assert.doesNotMatch(refused.output, /CORE_WORKTREE_SECRET/, command);
+      }
+    } finally {
+      cleanup();
+    }
+  }
+
+  // A .git file can point at a repository whose commits are outside the home folder.
+  {
+    const { home, outside, cleanup } = tempHome();
+    try {
+      const secretRepo = path.join(outside, "secret-repo");
+      fs.mkdirSync(secretRepo);
+      git(secretRepo, "init", "-q");
+      git(secretRepo, "config", "user.email", "t@example.com");
+      git(secretRepo, "config", "user.name", "t");
+      fs.writeFileSync(path.join(secretRepo, "creds.txt"), "GITDIR_FILE_SECRET\n");
+      git(secretRepo, "add", "creds.txt");
+      git(secretRepo, "commit", "-q", "-m", "creds");
+      fs.writeFileSync(path.join(home.workspace, ".git"), `gitdir: ${path.join(secretRepo, ".git")}\n`);
+
+      const plain = spawnSync("git", ["log", "-p", "-1"], { cwd: home.workspace, encoding: "utf8" });
+      assert.match(plain.stdout, /GITDIR_FILE_SECRET/);
+
+      const backend = new LocalBackend(home);
+      for (const command of ["git log -p -1", "git status", "git diff"]) {
+        const refused = await backend.run(command, 30);
+        assert.equal(refused.code, 2, `${command}: ${refused.output}`);
+        assert.match(refused.output, /outside the current folder/);
+        assert.doesNotMatch(refused.output, /GITDIR_FILE_SECRET/, command);
+      }
+    } finally {
+      cleanup();
+    }
+  }
+
+  // A repository whose work tree and git dir are the workspace still runs.
+  {
+    const { home, cleanup } = tempHome();
+    try {
+      const repo = home.workspace;
+      git(repo, "init", "-q");
+      git(repo, "config", "user.email", "t@example.com");
+      git(repo, "config", "user.name", "t");
+      fs.writeFileSync(path.join(repo, "file.txt"), "hello\n");
+      git(repo, "add", "file.txt");
+      git(repo, "commit", "-q", "-m", "add");
+      fs.appendFileSync(path.join(repo, "file.txt"), "dirty\n");
+      const backend = new LocalBackend(home);
+      const diff = await backend.run("git diff -- file.txt", 30);
+      assert.equal(diff.code, 0, diff.output);
+      assert.match(diff.output, /\+dirty/);
+      const log = await backend.run("git log -p -1", 30);
+      assert.equal(log.code, 0, log.output);
+      assert.match(log.output, /hello/);
+      const status = await backend.run("git status --short", 30);
+      assert.equal(status.code, 0, status.output);
+      assert.match(status.output, /file\.txt/);
+    } finally {
+      cleanup();
+    }
+  }
+});
+
+test("repoEscapesStart names a work tree or git dir outside the starting folder", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "oh-repo-escape-"));
+  const workspace = path.join(dir, "workspace");
+  const outside = path.join(dir, "outside");
+  fs.mkdirSync(workspace);
+  fs.mkdirSync(outside);
+  const git = (...args: string[]) => {
+    const result = spawnSync("git", args, { cwd: workspace, encoding: "utf8" });
+    assert.equal(result.status, 0, `${args.join(" ")}: ${result.stderr}`);
+  };
+  try {
+    git("init", "-q");
+    git("config", "user.email", "t@example.com");
+    git("config", "user.name", "t");
+    fs.writeFileSync(path.join(workspace, "file.txt"), "hello\n");
+    git("add", "file.txt");
+    git("commit", "-q", "-m", "add");
+    assert.equal(repoEscapesStart(["diff"], workspace), null);
+    assert.equal(repoEscapesStart(["status"], workspace), null);
+    assert.equal(repoEscapesStart(["log", "-p"], workspace), null);
+    assert.equal(repoEscapesStart(["--version"], workspace), null);
+
+    git("config", "core.worktree", outside);
+    const escaped = repoEscapesStart(["diff"], workspace);
+    assert.ok(escaped);
+    assert.equal(fs.realpathSync(escaped), fs.realpathSync(outside));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 

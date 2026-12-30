@@ -80,6 +80,20 @@ test("diff commands are told not to run a repository program, and other commands
     ["diff", "--output-indicator-new", "+"],
     ["status", "--textconv"],
     ["status", "--output=file.txt"],
+    ["status"],
+    ["status", "-sb"],
+    ["status", "--no-verbose"],
+    ["status", "--", "-v"],
+    ["status", "--end-of-options", "-v"],
+    // git status -v prints a patch and runs a repository textconv; status cannot take --no-textconv
+    ["status", "-v"],
+    ["status", "-vv"],
+    ["status", "--verbose"],
+    ["status", "--verb"],
+    ["status", "--v"],
+    ["status", "-sbv"],
+    ["--no-pager", "status", "-v"],
+    ["-c", "status.verbose=true", "status", "-v"],
   ];
   for (const args of cases) {
     assert.deepEqual(wrappedArgs(args), refusedGitArg(args) ? null : rewriteGitArgs(args), args.join(" "));
@@ -91,6 +105,11 @@ test("diff commands are told not to run a repository program, and other commands
   assert.equal(refusedGitArg(["diff", "--", "--ext-diff"]), null);
   assert.equal(refusedGitArg(["diff", "--end-of-options", "--", "--ext-diff"]), null);
   assert.equal(refusedGitArg(["status", "--ext-diff"]), null);
+  assert.equal(refusedGitArg(["status", "-v"]), "-v");
+  assert.equal(refusedGitArg(["status", "--verb"]), "--verb");
+  assert.equal(refusedGitArg(["status", "--no-verbose"]), null);
+  assert.equal(refusedGitArg(["status", "--", "-v"]), null);
+  assert.equal(refusedGitArg(["status", "--end-of-options", "-v"]), null);
   assert.equal(refusedGitArg(["log", "-1", "--output=.git/config"]), "--output=.git/config");
   assert.equal(refusedGitArg(["diff", "--output", "file.txt"]), "--output");
   assert.equal(refusedGitArg(["log", "--", "--output=file.txt"]), null);
@@ -184,6 +203,35 @@ test("git log does not run a textconv from the repository, and git diff still sh
       assert.match(refused.output, /is not allowed here/);
       assert.equal(fs.existsSync(proof), false, `${command} ran the repository program`);
     }
+    // git status -v is allowlisted and prints a patch, which runs the same textconv. Status cannot
+    // be given --no-textconv, so the wrapper refuses the verbose forms. Plain status still runs.
+    git("add", "file.txt");
+    const savedStatus = ["GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_KEY_1", "GIT_CONFIG_KEY_2", "GIT_CONFIG_VALUE_0", "GIT_CONFIG_VALUE_1", "GIT_CONFIG_VALUE_2"];
+    const priorStatus = savedStatus.map((k) => process.env[k]);
+    for (const k of savedStatus) delete process.env[k];
+    try {
+      fs.rmSync(proof, { force: true });
+      const plainVerbose = spawnSync("git", ["status", "-v"], { cwd: repo, encoding: "utf8" });
+      assert.equal(plainVerbose.status, 0, plainVerbose.stderr);
+      assert.equal(fs.readFileSync(proof, "utf8").trim(), "TEXTCONV_RAN", "the planted textconv did not run for a plain git status -v");
+    } finally {
+      savedStatus.forEach((k, i) => {
+        if (priorStatus[i] === undefined) delete process.env[k];
+        else process.env[k] = priorStatus[i];
+      });
+    }
+    fs.rmSync(proof, { force: true });
+    for (const command of ["git status -v", "git status -vv", "git status --verbose", "git status --verb", "git status -sbv"]) {
+      const refused = await backend.run(command, 30);
+      assert.equal(refused.code, 2, `${command}: ${refused.output}`);
+      assert.match(refused.output, /is not allowed here/);
+      assert.equal(fs.existsSync(proof), false, `${command} ran the repository textconv`);
+    }
+    const plain = await backend.run("git status", 30);
+    assert.equal(plain.code, 0, plain.output);
+    assert.equal(fs.existsSync(proof), false, "plain git status ran the repository textconv");
+    assert.match(plain.output, /file\.txt/);
+
     const planted = path.join(repo, ".git", "config");
     const before = fs.readFileSync(planted, "utf8");
     const wrote = await backend.run("git log -1 --format=pwned --output=.git/config", 30);

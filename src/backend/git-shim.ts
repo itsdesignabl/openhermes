@@ -8,6 +8,8 @@ import type { Home } from "../kernel/home.js";
  * Commands that turn a diff driver from the repository into a program (`diff.<name>.textconv`,
  * `diff.external`). `git log` and `git diff` are on the starter allowlist, so that program would
  * run with no approval. `--no-textconv` and `--no-ext-diff` keep Git's own diff.
+ * `git status` is on that allowlist too, and `git status -v` prints the same patch: Git does not
+ * accept `--no-textconv` on status, so a verbose status is refused.
  * `git diff` also compares two paths on disk, with or without `--no-index`, and would print a file
  * outside the repository. That read is refused.
  * `--output` is refused on these commands too: it writes a file, and `git log --output=.git/config`
@@ -33,8 +35,8 @@ const STANDALONE = new Set([
   "--no-optional-locks",
 ]);
 
-/** The index of the diff command in `args`, or -1 when the arguments are passed through unchanged. */
-function diffCommandIndex(args: readonly string[]): number {
+/** The index of the subcommand in `args`, or -1 when the arguments are passed through unchanged. */
+function subcommandIndex(args: readonly string[]): number {
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
     if (TAKES_VALUE.has(a)) {
@@ -53,9 +55,43 @@ function diffCommandIndex(args: readonly string[]): number {
       continue;
     }
     if (STANDALONE.has(a)) continue;
-    return DIFF_COMMANDS.has(a) ? i : -1;
+    return i;
   }
   return -1;
+}
+
+/** The index of the diff command in `args`, or -1 when the arguments are passed through unchanged. */
+function diffCommandIndex(args: readonly string[]): number {
+  const i = subcommandIndex(args);
+  return i >= 0 && DIFF_COMMANDS.has(args[i]!) ? i : -1;
+}
+
+/**
+ * `git status -v` prints a patch, and Git runs `diff.<name>.textconv` while it does. Status does not
+ * accept `--no-textconv`, so the verbose forms are refused. Git takes any unique prefix of `--verbose`
+ * (`--v` included) and a `v` inside a short-option cluster (`-sbv`). `--no-verbose` stays allowed.
+ */
+function verboseStatusArg(arg: string): boolean {
+  if (arg.startsWith("--")) {
+    let name = arg.slice(2);
+    if (name.startsWith("no-")) return false;
+    const eq = name.indexOf("=");
+    if (eq >= 0) name = name.slice(0, eq);
+    return name.length > 0 && "verbose".startsWith(name);
+  }
+  return arg.startsWith("-") && arg.includes("v");
+}
+
+/** The verbose flag on a `git status` command, or null. */
+function statusVerboseArg(args: readonly string[]): string | null {
+  const i = subcommandIndex(args);
+  if (i < 0 || args[i] !== "status") return null;
+  for (const a of args.slice(i + 1)) {
+    // After `--` or `--end-of-options`, Git reads the word as a path, including one spelled `-v`.
+    if (a === "--" || a === "--end-of-options") return null;
+    if (verboseStatusArg(a)) return a;
+  }
+  return null;
 }
 
 /**
@@ -244,6 +280,8 @@ export function diffOutsideArg(args: readonly string[], cwd: string): string | n
  * after `--`.
  */
 export function refusedGitArg(args: readonly string[]): string | null {
+  const verbose = statusVerboseArg(args);
+  if (verbose) return verbose;
   const i = diffCommandIndex(args);
   if (i < 0) return null;
   for (const a of args.slice(i + 1)) {
@@ -273,6 +311,7 @@ export function rewriteGitArgs(args: readonly string[]): string[] {
  */
 export const GIT_WRAPPER_SH = `#!/bin/sh
 # Skip repository diff programs (textconv, external diff) for diff, log, show, format-patch and range-diff.
+# git status -v prints a patch too, and status does not accept --no-textconv, so a verbose status is refused.
 # No dirname or sed: a command's PATH may not include them (the shell builtins are enough).
 here=\${0%/*}
 real=
@@ -374,6 +413,31 @@ while [ $# -gt 0 ]; do
       ;;
     --paginate|--no-pager|--bare|--no-replace-objects|--literal-pathspecs|--glob-pathspecs|--noglob-pathspecs|--icase-pathspecs|-p|-P|--no-optional-locks)
       before="$before $(quote "$a")"
+      ;;
+    status)
+      # git status -v prints a patch and runs diff.<name>.textconv. Status does not take --no-textconv,
+      # so the verbose forms are refused. Git accepts any unique prefix of --verbose, and a v in a
+      # short-option cluster. After -- or --end-of-options the word is a path.
+      for x in "$@"; do
+        if [ "$x" = "--" ] || [ "$x" = "--end-of-options" ]; then
+          break
+        fi
+        case $x in
+          --no-*)
+            ;;
+          --v|--v=*|--ve|--ve=*|--ver|--ver=*|--verb|--verb=*|--verbo|--verbo=*|--verbos|--verbos=*|--verbose|--verbose=*)
+            echo "git: $x is not allowed here, since it runs a program named in the repository's config" >&2
+            exit 2
+            ;;
+          --*)
+            ;;
+          -*v*)
+            echo "git: $x is not allowed here, since it runs a program named in the repository's config" >&2
+            exit 2
+            ;;
+        esac
+      done
+      eval "exec \\"\\$real\\" $orig"
       ;;
     diff|log|show|format-patch|range-diff)
       # A later --textconv or --ext-diff would undo the flags added here, so those are refused
